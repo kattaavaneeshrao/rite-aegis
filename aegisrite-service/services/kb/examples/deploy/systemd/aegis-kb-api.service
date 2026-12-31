@@ -1,0 +1,44 @@
+# aegis-kb REST API as a systemd service, on a VM or bare metal, with no containers.
+#
+#   sudo useradd --system --home /opt/aegis-kb --shell /usr/sbin/nologin aegis-kb
+#   sudo python3.12 -m venv /opt/aegis-kb/venv
+#   sudo /opt/aegis-kb/venv/bin/pip install /path/to/aegis_kb-0.1.0-py3-none-any.whl   # or: pip install aegis-kb
+#   sudo install -m 0640 -o root -g aegis-kb aegis-kb.env.example /etc/aegis-kb.env    # then edit it
+#   sudo -u aegis-kb bash -c 'set -a; . /etc/aegis-kb.env; set +a; exec /opt/aegis-kb/venv/bin/aegis-kb migrate'
+#   sudo cp aegis-kb-api.service aegis-kb-worker.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now aegis-kb-api aegis-kb-worker
+#   sudo -u aegis-kb bash -c 'set -a; . /etc/aegis-kb.env; set +a; exec /opt/aegis-kb/venv/bin/aegis-kb doctor'
+#
+# Replace every `change-me` in /etc/aegis-kb.env first. The service refuses a placeholder signing secret outside AEGIS_KB_ENV=local.
+#
+# These units have not been run under systemd by the authors of this repository (the CLI and the service they start
+# were verified natively on Windows and in containers); review the hardening options against your distribution.
+[Unit]
+Description=aegis-kb knowledge service (REST API)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aegis-kb
+Group=aegis-kb
+EnvironmentFile=/etc/aegis-kb.env
+# bind to loopback and put a TLS-terminating reverse proxy (nginx, Caddy, a load balancer) in front
+ExecStart=/opt/aegis-kb/venv/bin/aegis-kb serve --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+
+# hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/aegis-kb
+StateDirectory=aegis-kb
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

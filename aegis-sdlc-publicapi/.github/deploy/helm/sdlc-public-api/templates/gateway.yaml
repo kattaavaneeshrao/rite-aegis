@@ -1,0 +1,122 @@
+{{- /*
+  The gateway, as its image's user (10001). Its start command, vault-start, reads the signing key
+  from OCI Vault into the pod's memory (/run/secrets/gateway) and the Redis password into the
+  environment, signed in as the server; the shell then builds PUBLIC_API_REDIS_URL from the password
+  (URL-quoted) and drops the password, so only the URL reaches uvicorn.
+*/ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: public-api
+  labels:
+    {{- include "gw.labels" (dict "ctx" $ "name" "public-api") | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "gw.selector" (dict "ctx" $ "name" "public-api") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gw.labels" (dict "ctx" $ "name" "public-api") | nindent 8 }}
+      annotations:
+        {{- include "gw.checksum" (pick .Values "settings" "vault" "repositories") | nindent 8 }}
+    spec:
+      {{- include "gw.podCommon" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: {{ include "gw.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # after the image's start command (aegis-vault-start), which reads the secrets first
+          args:
+            - sh
+            - -c
+            - |
+              PUBLIC_API_REDIS_URL="$(python -c 'import os, urllib.parse; print("redis://:" + urllib.parse.quote(os.environ["REDIS_PASSWORD"], safe="") + "@public-api-redis:6379/0")')" || exit 78
+              export PUBLIC_API_REDIS_URL
+              unset REDIS_PASSWORD
+              exec uvicorn sdlc_public_api.main:app --host 0.0.0.0 --port 8080 --workers "${PUBLIC_API_WORKERS:-2}" --no-access-log
+          envFrom:
+            - configMapRef:
+                name: public-api-config
+          # set here, after the ConfigMap: these win over it
+          env:
+            {{- include "gw.vaultEnv" . | nindent 12 }}
+            - name: VAULT_FILES
+              value: {{ printf "/run/secrets/gateway/signing-key.pem=%s" .Values.vault.signingKey | quote }}
+            - name: VAULT_SECRETS
+              value: {{ printf "REDIS_PASSWORD=%s" .Values.vault.redisPassword | quote }}
+            - name: PUBLIC_API_SIGNING_KEY_FILE
+              value: /run/secrets/gateway/signing-key.pem
+            {{- if .Values.repositories }}
+            - name: PUBLIC_API_REPOSITORIES_FILE
+              value: /etc/public-api/repositories.json
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+          # reading Vault and starting the workers takes a few seconds
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 20
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- include "gw.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: keys
+              mountPath: /run/secrets/gateway
+            {{- if .Values.repositories }}
+            - name: repositories
+              mountPath: /etc/public-api
+              readOnly: true
+            {{- end }}
+      volumes:
+        {{- include "gw.vaultVolume" "keys" | nindent 8 }}
+        {{- if .Values.repositories }}
+        - name: repositories
+          configMap:
+            name: public-api-repositories
+            defaultMode: 0444
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: public-api
+  labels:
+    {{- include "gw.labels" (dict "ctx" $ "name" "public-api") | nindent 4 }}
+spec:
+  {{- with .Values.nodePort }}
+  # On the server's 127.0.0.1 only (k3s nodeport-addresses); the host's nginx passes callers outside the cluster to it.
+  type: NodePort
+  {{- end }}
+  selector:
+    {{- include "gw.selector" (dict "ctx" $ "name" "public-api") | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      {{- with .Values.nodePort }}
+      nodePort: {{ . }}
+      {{- end }}

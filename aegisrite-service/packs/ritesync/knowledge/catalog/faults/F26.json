@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "auto",
+    "implemented": false
+  },
+  "component": "Target",
+  "description": null,
+  "item_id": "F26",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Blueprint F11",
+  "tier": "auto",
+  "title": "Lock wait or query timeout",
+  "usual_fix": null
+}

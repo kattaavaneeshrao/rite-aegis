@@ -1,0 +1,11 @@
+.venv
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+__pycache__
+*.pyc
+tests
+vault-start/tests
+images
+e2e

@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "auto",
+    "implemented": true
+  },
+  "component": "Fusion BIP",
+  "description": "Fusion BI Publisher is busy: it refused the request because its thread or concurrency limit is reached. The data is fine; Fusion needs a moment.",
+  "item_id": "F06",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Blueprint F4",
+  "tier": "auto",
+  "title": "BIP busy (503, ServerBusy, thread limit)",
+  "usual_fix": "Re-queue the table after a longer wait than for a 502 (1, 2, then 4 minutes, each spread a little so tables do not return together)."
+}

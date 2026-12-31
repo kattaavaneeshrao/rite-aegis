@@ -1,0 +1,1 @@
+A verification result: Verify re-checked an incident after an action ran and said whether the fault is gone. Check that the checks it used (the rule did not fire again, the probe answers, the figures are back to normal) support the result it gave over the window it watched, and that a pass is not claimed on a short or empty window.

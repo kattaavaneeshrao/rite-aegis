@@ -1,0 +1,85 @@
+{
+  "uid": "aegis-stack-health",
+  "title": "Aegis stack health",
+  "description": "Is the observability pipeline itself healthy? If logs or metrics stop arriving, detection goes blind.",
+  "tags": ["aegis", "platform"],
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "timezone": "utc",
+  "panels": [
+    {
+      "id": 1, "type": "stat", "title": "Targets up",
+      "gridPos": { "h": 5, "w": 4, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "aegis-prometheus" },
+      "targets": [{ "refId": "A", "expr": "sum(up)", "instant": true }],
+      "fieldConfig": { "defaults": { "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] } }, "overrides": [] }
+    },
+    {
+      "id": 2, "type": "stat", "title": "Targets down",
+      "gridPos": { "h": 5, "w": 4, "x": 4, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "aegis-prometheus" },
+      "targets": [{ "refId": "A", "expr": "count(up == 0) or vector(0)", "instant": true }],
+      "fieldConfig": { "defaults": { "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } }, "overrides": [] }
+    },
+    {
+      "id": 3, "type": "stat", "title": "Log lines shipped / s",
+      "gridPos": { "h": 5, "w": 4, "x": 8, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "aegis-prometheus" },
+      "targets": [{ "refId": "A", "expr": "sum(rate(loki_write_sent_entries_total[1m]))", "instant": true }],
+      "fieldConfig": { "defaults": { "unit": "ops", "decimals": 1 }, "overrides": [] }
+    },
+    {
+      "id": 4, "type": "stat", "title": "Log lines dropped / s",
+      "gridPos": { "h": 5, "w": 4, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "aegis-prometheus" },
+      "targets": [{ "refId": "A", "expr": "sum(rate(loki_write_dropped_entries_total[5m])) or vector(0)", "instant": true }],
+      "fieldConfig": { "defaults": { "unit": "ops", "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 0.001 }] } }, "overrides": [] }
+    },
+    {
+      "id": 5, "type": "stat", "title": "Metric samples failing / s",
+      "gridPos": { "h": 5, "w": 4, "x": 16, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "aegis-prometheus" },
+      "targets": [{ "refId": "A", "expr": "sum(rate(prometheus_remote_storage_samples_failed_total[5m])) or vector(0)", "instant": true }],
+      "fieldConfig": { "defaults": { "unit": "ops", "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 0.001 }] } }, "overrides": [] }
+    },
+    {
+      "id": 6, "type": "stat", "title": "Firing alerts",
+      "gridPos": { "h": 5, "w": 4, "x": 20, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "aegis-prometheus" },
+      "targets": [{ "refId": "A", "expr": "count(ALERTS{alertstate=\"firing\"}) or vector(0)", "instant": true }],
+      "fieldConfig": { "defaults": { "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } }, "overrides": [] }
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "Target availability",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "aegis-prometheus" },
+      "targets": [{ "refId": "A", "expr": "up", "legendFormat": "{{job}}" }],
+      "fieldConfig": { "defaults": { "min": 0, "max": 1.1 }, "overrides": [] }
+    },
+    {
+      "id": 8, "type": "timeseries", "title": "Log lines per second by product and environment",
+      "description": "Counted from the lines Loki holds. A product whose line goes flat has stopped logging or stopped shipping.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "loki", "uid": "aegis-loki" },
+      "targets": [{ "refId": "A", "expr": "sum by (product, env) (rate({product=~\".+\"}[1m]))", "legendFormat": "{{product}} / {{env}}", "queryType": "range" }],
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] }
+    },
+    {
+      "id": 9, "type": "timeseries", "title": "Alloy memory",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "aegis-prometheus" },
+      "targets": [{ "refId": "A", "expr": "go_memstats_alloc_bytes{job=\"alloy\"}", "legendFormat": "alloy heap" }],
+      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] }
+    },
+    {
+      "id": 10, "type": "timeseries", "title": "Loki rejected lines by reason",
+      "description": "Reasons include too old, rate limited and too many streams (a label with unbounded values).",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "aegis-prometheus" },
+      "targets": [{ "refId": "A", "expr": "sum by (reason) (rate(loki_discarded_samples_total[5m]))", "legendFormat": "{{reason}}" }],
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] }
+    }
+  ]
+}

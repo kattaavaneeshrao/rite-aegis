@@ -1,0 +1,8 @@
+# Made-up values that are still in old commits, each reviewed. One line is one finding: commit:file:rule:line, so
+# anything new is still reported. Never add a real secret here: revoke it, and make a new one.
+
+# The design prototype (removed): invented incident numbers the scanner reads as keys
+1023f9d32385bae7f2a621c1ef80630dbc47f2f6:prototype/aegis-console-prototype.html:generic-api-key:566
+1023f9d32385bae7f2a621c1ef80630dbc47f2f6:prototype/aegis-console-prototype.html:generic-api-key:603
+1023f9d32385bae7f2a621c1ef80630dbc47f2f6:prototype/aegis-console-prototype.html:generic-api-key:613
+1023f9d32385bae7f2a621c1ef80630dbc47f2f6:prototype/aegis-console-prototype.html:generic-api-key:637

@@ -1,0 +1,40 @@
+apiVersion: 1
+
+# Stable uids: dashboards reference these, so the same dashboards work against the platform team's Grafana
+# once its datasources are given the same uids (or the uids are mapped on import).
+datasources:
+  - name: Prometheus
+    uid: aegis-prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 15s
+
+  - name: Loki
+    uid: aegis-loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    jsonData:
+      maxLines: 1000
+      derivedFields:
+        # a trace_id on a log line links straight to the trace
+        - name: trace_id
+          matcherType: label
+          matcherRegex: trace_id
+          url: "$${__value.raw}"
+          datasourceUid: aegis-tempo
+
+  - name: Tempo
+    uid: aegis-tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    jsonData:
+      tracesToLogsV2:
+        datasourceUid: aegis-loki
+        filterByTraceID: false
+        customQuery: true
+        query: '{product=~".+"} | trace_id="$${__trace.traceId}"'

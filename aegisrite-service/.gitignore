@@ -1,0 +1,48 @@
+# python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+coverage.xml
+htmlcov/
+dist/
+build/
+*.egg-info/
+venv/
+
+# node
+node_modules/
+*.tsbuildinfo
+
+# local state and secrets: never commit
+docker/kb/.env
+docker/kb/knowledge/
+.data/
+# The local keys: action signing and the maps' secrets (made by make up / make keys)
+.secrets/
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+!docker/kb/.env.example
+
+# copies the Helm chart is packed with (.github/deploy/scripts/sync-chart-files.sh)
+.github/deploy/helm/aegisrite/files/
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+backups/
+
+# Local working notes for the AI tooling and project management: kept on disk, not in the repository.
+/.agent/
+/.guidelines/
+/.specialists/
+/project-management/

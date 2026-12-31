@@ -1,0 +1,29 @@
+#!/bin/sh
+# sdlc-start <aegis-sdlc command ...>
+#
+# On the server, after aegis-vault-start has put the passwords in the environment (DB_PASSWORD,
+# REDIS_PASSWORD), builds SDLC_DATABASE_URL and SDLC_REDIS_URL from them and from DB_HOST, DB_PORT,
+# DB_NAME, DB_USER, DB_SSLMODE and REDIS_HOST (all URL-quoted), drops the passwords, and runs
+# `aegis-sdlc <command>`. The Helm chart starts every container with
+# `aegis-vault-start sdlc-start <command>`; an operator runs a one-off command the same way:
+#   kubectl -n sdlc exec deploy/sdlc-api -c api -- aegis-vault-start sdlc-start client list
+# Without DB_PASSWORD (docker compose, CI) it runs aegis-sdlc unchanged.
+set -eu
+if [ -n "${DB_PASSWORD:-}" ]; then
+  urls="$(python - <<'PY'
+import os, shlex
+from urllib.parse import quote
+e = os.environ
+db = "postgresql+asyncpg://%s:%s@%s:%s/%s?ssl=%s" % (
+    quote(e["DB_USER"], safe=""), quote(e["DB_PASSWORD"], safe=""), e["DB_HOST"], e.get("DB_PORT") or "5432",
+    quote(e["DB_NAME"], safe=""), e.get("DB_SSLMODE") or "require")
+redis = "redis://:%s@%s:6379/0" % (quote(e["REDIS_PASSWORD"], safe=""), e.get("REDIS_HOST") or "sdlc-redis")
+print("SDLC_DATABASE_URL=" + shlex.quote(db))
+print("SDLC_REDIS_URL=" + shlex.quote(redis))
+PY
+  )" || exit 78
+  eval "$urls"
+  export SDLC_DATABASE_URL SDLC_REDIS_URL
+  unset DB_PASSWORD REDIS_PASSWORD urls
+fi
+exec aegis-sdlc "$@"

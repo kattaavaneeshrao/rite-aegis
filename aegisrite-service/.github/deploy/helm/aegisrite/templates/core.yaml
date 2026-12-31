@@ -1,0 +1,111 @@
+# Core is Temporal (auto-setup), keeping its data in its two databases (CORE_DB, CORE_VISIBILITY_DB)
+# on its own PostgreSQL in the cluster (core-db.yaml), which it creates and updates when it starts.
+# Its settings are the ConfigMap aegis-core-env; its database password is read from OCI Vault into
+# the pod's memory by the init container. Reached at core:7233 (CORE_HOST).
+apiVersion: v1
+kind: Service
+metadata:
+  name: core
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "core") | nindent 4 }}
+spec:
+  selector:
+    {{- include "aegis.selector" (dict "ctx" $ "name" "core") | nindent 4 }}
+  ports:
+    - name: grpc
+      port: 7233
+      targetPort: grpc
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: core
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "core") | nindent 4 }}
+spec:
+  replicas: 1
+  # One at a time: auto-setup updates the schema when it starts.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" $ "name" "core") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aegis.labels" (dict "ctx" $ "name" "core") | nindent 8 }}
+        {{- include "aegis.vaultLabel" . | nindent 8 }}
+      annotations:
+        {{- include "aegis.checksum" (pick .Values.settings "coreEnv" "vault" "encrypted") | nindent 8 }}
+    spec:
+      {{- include "aegis.podCommon" . | nindent 6 }}
+      securityContext:
+        # the image's temporal user
+        {{- include "aegis.podSecurityAs" (dict "uid" 1000 "gid" 1000) | nindent 8 }}
+      initContainers:
+        # the image's temporal user (1000)
+        {{- include "aegis.vaultInit" (dict "ctx" $ "files" (printf "/run/vault/core-db-password=%s" .Values.settings.vault.coreDbPassword) "uid" 1000 "gid" 1000) | nindent 8 }}
+      containers:
+        - name: core
+          image: {{ .Values.images.core }}
+          # Temporal reads its database password from POSTGRES_PWD only: set it from the file, in
+          # this process alone, then start as on Docker (docker/core/pg-tls.sh; no TLS in the cluster).
+          command:
+            - /bin/bash
+            - -c
+            - POSTGRES_PWD="$(cat /run/vault/core-db-password)" && export POSTGRES_PWD && exec /bin/bash /etc/temporal/pg-tls.sh autosetup
+          envFrom:
+            - {{ include "aegis.settingsRef" . }}:
+                name: aegis-core-env
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # Listen on every address and announce the pod's own, so the namespace check below
+            # works before the Service sends it traffic.
+            - { name: BIND_ON_IP, value: "0.0.0.0" }
+            - { name: TEMPORAL_BROADCAST_ADDRESS, value: "$(POD_IP)" }
+            - { name: TEMPORAL_ADDRESS, value: "$(POD_IP):7233" }
+            - { name: TEMPORAL_CLI_ADDRESS, value: "$(POD_IP):7233" }
+          ports:
+            - name: grpc
+              containerPort: 7233
+          # Ready once the namespace exists, so workers never poll a namespace that isn't there.
+          startupProbe:
+            exec: &namespace
+              command: ["sh", "-c", "temporal operator namespace describe --namespace \"$DEFAULT_NAMESPACE\" --address \"$TEMPORAL_ADDRESS\" > /dev/null 2>&1"]
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            exec: *namespace
+            periodSeconds: 15
+            timeoutSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: grpc
+            periodSeconds: 20
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.core.resources | nindent 12 }}
+          securityContext:
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: core-files
+              mountPath: /etc/temporal/config/dynamicconfig/development-sql.yaml
+              subPath: development-sql.yaml
+              readOnly: true
+            - name: core-files
+              mountPath: /etc/temporal/pg-tls.sh
+              subPath: pg-tls.sh
+              readOnly: true
+            - name: vault
+              mountPath: /run/vault
+              readOnly: true
+      volumes:
+        - name: core-files
+          configMap:
+            name: aegis-core-files
+            defaultMode: 0555
+        {{- include "aegis.vaultVolume" "vault" | nindent 8 }}

@@ -1,0 +1,13 @@
+{
+  "attributes": {
+    "implemented": true,
+    "preview": "Rewind {table}'s extraction time to its last good point (at most {max_rewind_hours|48} hours back) and run an incremental load",
+    "protective": false
+  },
+  "description": "Sets the table's extraction time back to its last good point, minus a margin, and lets the next incremental load repair the duplicated rows (runbook R6). Never more than max_rewind_hours.",
+  "item_id": "A04",
+  "kind": "action",
+  "notes": "Precondition: The table's duplicates are by primary key; duplicates by ROW_ID need a person. Verification: The next run has no duplicates. Rollback: Set the extraction time back to where it was. Affects: RiteSync control table (RITE_MASTER_SYNC), RiteSync loader.",
+  "tier": "approve",
+  "title": "Rewind watermark"
+}

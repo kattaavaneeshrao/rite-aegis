@@ -1,0 +1,65 @@
+# How LienRite's log lines map onto the signal envelope (decision G4, detection plan section 5).
+#
+# For each field the first source that gives a value wins: a stream label, then a field of the
+# line when the line is JSON, then the `value` group of a regex over the line.
+#
+# DRAFT, written on 9 Nov 2026 from LienRite's two jobs, last 24 hours:
+# - lienrite-web (pwp-dev's Loki; the job LienRite DEV's map reads): the web server's log, plain
+#   text. Its access lines are in the combined format,
+#   '10.89.0.95 - - [09/Nov/2026:09:18:41 +0000] "GET /.env HTTP/1.1" 200 19170 "-" "Mozilla/..."',
+#   and its streams are labelled env, host, job, service, service_name and level (info, or error
+#   for its error-log lines), so the level comes from the label; the HTTP status is an attribute
+#   (http_status) for rules to match 5xx on. Seen: 200, 404 and 405.
+# - lienrite-service (pwp-dev's Loki, 120 lines in 7 days, quiet since 6 Nov; also on the
+#   organization's Loki): the Spring Boot backend. Labelled level (debug, info, warn), service,
+#   service_name, env and host; its JSON lines carry timestamp, message, level, logger_name,
+#   thread_name, app (lienrite-svc), and per request traceId, apiName and userId, and per document
+#   documentId, invoiceNumber, invoiceClass, fusionInvoiceId and attachmentId.
+# The level regexes are for lines without a level label: a web server error log
+# ('2026/11/09 01:31:08 [error] 32#32: ...') and Spring's default console format.
+product: LIENRITE
+
+fields:
+  level:
+    labels: [level]
+    json: [level]
+    # "2026/11/09 01:31:08 [error] 32#32: *1 ..." or "2026-11-09 08:35:46.274  ERROR 1 --- [...] ..."
+    regex: '^(?:\d{4}/\d{2}/\d{2} [0-9:]+ \[|\d{4}-\d{2}-\d{2}[ T][0-9:.,]+Z?\s+)(?P<value>debug|info|notice|warn|error|crit|alert|emerg|TRACE|DEBUG|INFO|WARNING|WARN|ERROR|FATAL)\b'
+  component:
+    labels: [service_name, service, job]
+    json: [app]
+  entity:
+    # The waiver or lien document a line is about, else the invoice it is attached to.
+    labels: [entity_id]
+    json: [documentId, invoiceNumber, entityId, entity_id]
+  request_id:
+    labels: [traceId, trace_id, request_id]
+    json: [traceId, requestId, request_id]
+
+# Copied into data.attributes, so rules (detection blocks in the kb catalog) can match on them.
+attributes:
+  # lienrite-web's access log: the status after the request, '"GET / HTTP/1.1" 200 19170'.
+  http_status:
+    regex: 'HTTP/[0-9.]+"\s+(?P<value>[1-5][0-9]{2})\s'
+  api:
+    json: [apiName]
+  logger:
+    json: [logger_name]
+  error_code:
+    labels: [error_code]
+    json: [errorCode, error_code]
+  # The Oracle Fusion invoice a signed document is attached to.
+  fusion_invoice_id:
+    json: [fusionInvoiceId]
+
+# Levels are lower-cased; these spellings are folded into debug, info, warn, error or fatal.
+levels:
+  trace: debug
+  notice: info
+  warning: warn
+  err: error
+  severe: error
+  crit: fatal
+  critical: fatal
+  alert: fatal
+  emerg: fatal

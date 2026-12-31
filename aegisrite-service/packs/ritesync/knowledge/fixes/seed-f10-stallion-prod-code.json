@@ -1,0 +1,15 @@
+{
+  "fix_id": "seed-f10-stallion-prod-code",
+  "title": "Seeded from the error document: F10 report with an incremental issue, fixed in code (STALLION_PROD)",
+  "product": "RITESYNC",
+  "rule_id": "F10",
+  "component": "Extractor",
+  "error_text": "IF THE REPORT HAVING THE INCREMENTAL ISSUE",
+  "root_cause": "The report's incremental extract was wrong in a way no re-queue or setting repairs.",
+  "resolution": "Needed a change in the code (the document), made by the report's owner. Aegis proposes no action; it routes the incident to the owner. (Seeded from the error document, STALLION_PROD sheet; not a recorded incident.)",
+  "resolution_type": "code_fix",
+  "verification_outcome": "unverified",
+  "seeded": true,
+  "environment": "STALLION_PROD",
+  "source": "RiteSync error document, STALLION_PROD sheet"
+}

@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "human",
+    "implemented": false
+  },
+  "component": "Fusion BIP",
+  "description": null,
+  "item_id": "F07",
+  "kind": "fault",
+  "severity": "high",
+  "source": "Blueprint F6",
+  "tier": "human",
+  "title": "Service account password expired or locked",
+  "usual_fix": null
+}

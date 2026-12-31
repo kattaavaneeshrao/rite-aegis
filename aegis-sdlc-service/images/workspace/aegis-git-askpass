@@ -1,0 +1,6 @@
+#!/bin/sh
+# Answers git's credential prompts from the environment of the one clone or fetch exec; nothing is stored.
+case "$1" in
+  Username*) echo "${AEGIS_GIT_USER:-x-access-token}" ;;
+  *) echo "$AEGIS_GIT_TOKEN" ;;
+esac

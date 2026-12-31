@@ -1,0 +1,13 @@
+{
+  "attributes": {
+    "implemented": true,
+    "preview": "Restart the {service} service",
+    "protective": false
+  },
+  "description": "Restarts one container of RiteSync's stack, or starts it when it is stopped, so a service that went down comes back (the test kit's fix for make demo-outage).",
+  "item_id": "A08",
+  "kind": "action",
+  "notes": "Precondition: The service is stopped or unhealthy, and restarting it interrupts nothing in flight that matters. Verification: The service is running again and answers its health check. Rollback: None needed; a restart changes no data. Affects: RiteSync service container.",
+  "tier": "approve",
+  "title": "Restart service"
+}

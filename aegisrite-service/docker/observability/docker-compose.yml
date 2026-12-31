@@ -1,0 +1,190 @@
+# Aegis observability stack for local development and tests (TRD 3, 5, 18.1).
+#
+# In production Aegis is watched by the platform team's existing Grafana stack (TRD 18); this file runs a
+# stand-in for it. What carries over to production is the configuration, not the containers:
+#   alloy/      pipelines that ship logs, metrics and traces (label scheme, redaction)
+#   prometheus/ alert and SLO recording rules
+#   grafana/    dashboards as code
+#
+#   cp .env.example .env     # once
+#   docker compose --env-file .env up -d --build
+#
+# Every image is pinned to an exact version. Everything is published on 127.0.0.1 only.
+#
+# Loki has no login (auth_enabled: false), so who can reach it is decided by the network. It is NOT published on the Docker
+# bridge address any more (that let every container on the host read and write logs). Besides this project's own private
+# network, it joins one dedicated network, `aegis-loki`, and only the containers that read it join that too: the Aegis
+# backend, worker and signals (the map's Loki box reads it at http://loki:3100). Another local stack (RiteSync's) that must
+# read or write Loki joins it the same way, as an external network:
+#   services: { <service>: { networks: [aegis-loki] } }
+#   networks: { aegis-loki: { external: true, name: aegis-loki } }
+# Anything on that network has full access to the logs; add only what needs it. Alloy and Grafana reach Loki on this project's
+# network and need nothing extra.
+name: aegis-observability
+
+x-limits: &limits
+  restart: unless-stopped
+
+services:
+  loki:
+    <<: *limits
+    image: grafana/loki:3.4.2
+    container_name: aegis-loki
+    command: ["-config.file=/etc/loki/loki.yml"]
+    mem_limit: 768m
+    cpus: 1.0
+    # for the developer on this machine only; never the Docker bridge address (docker0)
+    ports:
+      - "127.0.0.1:${LOKI_PORT:-3110}:3100"
+    networks:
+      default:
+      aegis-loki:
+        aliases: [loki]
+    volumes:
+      - ./loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki_data:/loki
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3100/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  prometheus:
+    <<: *limits
+    image: prom/prometheus:v3.2.1
+    container_name: aegis-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-30d}
+      - --web.enable-remote-write-receiver
+      - --web.enable-lifecycle
+    mem_limit: 512m
+    cpus: 1.0
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9095}:9090"
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:9090/-/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  tempo:
+    <<: *limits
+    image: grafana/tempo:2.7.1
+    container_name: aegis-tempo
+    command: ["-config.file=/etc/tempo/tempo.yml"]
+    mem_limit: 512m
+    cpus: 1.0
+    ports:
+      - "127.0.0.1:${TEMPO_PORT:-3210}:3200"
+    volumes:
+      - ./tempo/tempo.yml:/etc/tempo/tempo.yml:ro
+      - tempo_data:/var/tempo
+    # the tempo image has no shell or wget; readiness is checked from outside (scripts/smoke.py)
+
+  alloy:
+    <<: *limits
+    image: grafana/alloy:v1.7.5
+    container_name: aegis-alloy
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - --disable-reporting
+      - /etc/alloy/config.d
+    mem_limit: 384m
+    cpus: 1.0
+    depends_on:
+      loki:
+        condition: service_healthy
+      prometheus:
+        condition: service_healthy
+    environment:
+      # where Alloy pushes logs; the default is the local Loki. Set LOKI_URL in .env to ship to another Loki.
+      LOKI_URL: ${LOKI_URL:-http://loki:3100/loki/api/v1/push}
+      PROMETHEUS_URL: http://prometheus:9090/api/v1/write
+      TEMPO_ENDPOINT: tempo:4317
+      AEGIS_ENV: ${AEGIS_ENV:-local}
+    ports:
+      - "127.0.0.1:${ALLOY_UI_PORT:-12345}:12345"
+      - "127.0.0.1:${OTLP_GRPC_PORT:-4317}:4317"
+      - "127.0.0.1:${OTLP_HTTP_PORT:-4318}:4318"
+    volumes:
+      - ./alloy/config.d:/etc/alloy/config.d:ro
+      - alloy_data:/var/lib/alloy/data
+      - sample_logs:/var/log/apps/sample:ro
+      # lets Alloy tail other compose projects' containers (see alloy/templates/app-logs-docker.alloy.example).
+      # Note: ":ro" only protects the socket file; the Docker API behind it is not read-only. Alloy only lists
+      # containers and reads their logs, but anyone who can change its config could do more. Local / dev use.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  grafana:
+    <<: *limits
+    image: grafana/grafana:11.5.2
+    container_name: aegis-grafana
+    mem_limit: 384m
+    cpus: 0.5
+    depends_on:
+      loki:
+        condition: service_healthy
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/aegis-stack-health.json
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3300}:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  # Sample application: writes JSON log lines (normal traffic, and the F01-style error on demand) into
+  # the shared log volume that Alloy tails, and exposes metrics that Alloy scrapes. It exists so the stack
+  # can be tested without any real product. Start it with `--profile sample`.
+  sample-app:
+    profiles: ["sample"]
+    <<: *limits
+    build:
+      context: ./sample-app
+    image: aegis-sample-app:local
+    container_name: aegis-sample-app
+    mem_limit: 128m
+    cpus: 0.25
+    environment:
+      LOG_FILE: /logs/app.log
+      METRICS_PORT: "9100"
+      LINES_PER_SECOND: ${SAMPLE_LINES_PER_SECOND:-5}
+      FAULT_EVERY_SECONDS: ${SAMPLE_FAULT_EVERY_SECONDS:-0}
+    ports:
+      - "127.0.0.1:${SAMPLE_PORT:-9100}:9100"
+    volumes:
+      - sample_logs:/logs
+
+networks:
+  # The Loki access network (see the top of this file). Aegis's own compose file declares the same name, so whichever stack
+  # starts first creates it; Compose warns once that the network was not created for the other project, which is harmless.
+  aegis-loki:
+    name: aegis-loki
+
+volumes:
+  loki_data:
+  prometheus_data:
+  tempo_data:
+  alloy_data:
+  grafana_data:
+  sample_logs:

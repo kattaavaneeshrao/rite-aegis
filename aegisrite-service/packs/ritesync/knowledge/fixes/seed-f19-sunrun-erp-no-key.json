@@ -1,0 +1,15 @@
+{
+  "fix_id": "seed-f19-sunrun-erp-no-key",
+  "title": "Seeded from the error document: F19 \"Incorrect syntax near ','\" on a table with no key (SUNRUN_ERP)",
+  "product": "RITESYNC",
+  "rule_id": "F19",
+  "component": "Loader (MSSQL)",
+  "error_text": "Error While Insert Into Target Instance: Incorrect syntax near ','.",
+  "root_cause": "The MSSQL target rejected the insert with \"Incorrect syntax near ','\": the table's ORDER_BY in RITE_MASTER_SYNC named no ROW_ID or primary key, so the generated statement was incomplete.",
+  "resolution": "The table has neither a ROW_ID nor a primary key, so ATTRIBUTE9 was set to FULLREFRESH; the table then synced by itself with full loads. Aegis's plan for a table without a key: A05 (set full refresh) then A03 (initial load). (Seeded from the error document, SUNRUN_ERP sheet; not a recorded incident.)",
+  "resolution_type": "action",
+  "verification_outcome": "unverified",
+  "seeded": true,
+  "environment": "SUNRUN_ERP",
+  "source": "RiteSync error document, SUNRUN_ERP sheet"
+}

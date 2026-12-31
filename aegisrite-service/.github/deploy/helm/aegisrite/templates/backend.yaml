@@ -1,0 +1,134 @@
+{{- $img := include "aegis.image" (dict "ctx" $ "component" "backend") }}
+# The API. One replica: it applies the database migrations and adds the first Admin when it starts
+# (backend/Dockerfile's command). It starts once PostgreSQL, Redis, Core, OPA and Kafka answer and the
+# detections topic exists, as depends_on does in docker/docker-compose.yml. Its start command reads its
+# passwords, tokens and keys from OCI Vault first (the image's ENTRYPOINT: no `command:` here).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "backend") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" $ "name" "backend") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aegis.labels" (dict "ctx" $ "name" "backend") | nindent 8 }}
+        {{- include "aegis.vaultLabel" . | nindent 8 }}
+      annotations:
+        {{- include "aegis.appChecksum" . | nindent 8 }}
+    spec:
+      {{- include "aegis.podCommon" . | nindent 6 }}
+      securityContext:
+        {{- include "aegis.podSecurity" . | nindent 8 }}
+      initContainers:
+        - name: wait-for-dependencies
+          image: {{ $img }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "/scripts/wait_for.py", "deps"]
+          {{- include "aegis.envFrom" . | nindent 10 }}
+          securityContext:
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 100m, memory: 64Mi }
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+        {{- if .Values.kafka.enabled }}
+        - name: kafka-topics
+          image: {{ .Values.images.kafka }}
+          command:
+            - sh
+            - -c
+            - |
+              until /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:29092 > /dev/null 2>&1; do
+                echo "waiting for kafka"; sleep 5
+              done
+              exec sh /scripts/create-topics.sh
+          env:
+            - name: LOG_DIR
+              value: /tmp
+            - name: KAFKA_HEAP_OPTS
+              value: -Xmx256m
+            {{- range list "DETECTIONS_TOPIC" "KAFKA_TOPIC_PARTITIONS" "KAFKA_TOPIC_REPLICATION" "SIGNALS_NORM_RETENTION_HOURS" }}
+            - name: {{ . }}
+              valueFrom:
+                {{ include "aegis.settingsKeyRef" $ }}:
+                  name: aegis-config
+                  key: {{ . }}
+            {{- end }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: { cpu: 50m, memory: 256Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+        {{- end }}
+      containers:
+        - name: backend
+          image: {{ $img }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8000
+          {{- include "aegis.envFrom" . | nindent 10 }}
+          {{- include "aegis.backendVault" (dict "ctx" $ "keys" true) | nindent 10 }}
+          # Migrations run before the API listens: up to 10 minutes.
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.backend.resources | nindent 12 }}
+          securityContext:
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            {{- include "aegis.keyMounts" . | nindent 12 }}
+      volumes:
+        {{- include "aegis.keyVolumes" . | nindent 8 }}
+        {{- include "aegis.scriptsVolume" . | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "backend") | nindent 4 }}
+spec:
+  {{- with .Values.backend.nodePort }}
+  # On the server's 127.0.0.1 only (k3s --kube-proxy-arg=nodeport-addresses=127.0.0.1/32); the
+  # host's nginx passes the load balancer's traffic to it.
+  type: NodePort
+  {{- end }}
+  selector:
+    {{- include "aegis.selector" (dict "ctx" $ "name" "backend") | nindent 4 }}
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+      {{- with .Values.backend.nodePort }}
+      nodePort: {{ . }}
+      {{- end }}

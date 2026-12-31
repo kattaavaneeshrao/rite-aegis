@@ -1,0 +1,76 @@
+# The decision gate (OPA), at opa:8181 (OPA_URL). Loads only the policies (policies/aegis), not
+# their tests or test data, as in docker/docker-compose.yml.
+apiVersion: v1
+kind: Service
+metadata:
+  name: opa
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "opa") | nindent 4 }}
+spec:
+  selector:
+    {{- include "aegis.selector" (dict "ctx" $ "name" "opa") | nindent 4 }}
+  ports:
+    - name: http
+      port: 8181
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opa
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "opa") | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" $ "name" "opa") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aegis.labels" (dict "ctx" $ "name" "opa") | nindent 8 }}
+      annotations:
+        # A policy change restarts OPA with it.
+        aegis.rite.digital/policies-checksum: {{ include (print $.Template.BasePath "/files.yaml") . | sha256sum }}
+    spec:
+      {{- include "aegis.podCommon" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: opa
+          image: {{ .Values.images.opa }}
+          # --ignore=.*: a ConfigMap volume also holds hidden copies of its files (..data/, ..<timestamp>/),
+          # which OPA would load as well and refuse as duplicate rules.
+          args: ["run", "--server", "--addr=:8181", "--log-level=error", "--ignore=.*", "/policies/aegis"]
+          ports:
+            - name: http
+              containerPort: 8181
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 20
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.opa.resources | nindent 12 }}
+          securityContext:
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: policies
+              mountPath: /policies/aegis
+              readOnly: true
+      volumes:
+        - name: policies
+          configMap:
+            name: aegis-opa-policies
+            items:
+              {{- range $path, $_ := .Files.Glob "files/policies/aegis/**" }}
+              {{- $rel := trimPrefix "files/policies/aegis/" $path }}
+              - key: {{ $rel | replace "/" "__" }}
+                path: {{ $rel }}
+              {{- end }}

@@ -1,0 +1,15 @@
+{
+  "fix_id": "seed-f20-summit-prod-attribute2",
+  "title": "Seeded from the error document: F20 duplicates by primary key, Attribute2 set to T (SUMMIT_PROD)",
+  "product": "RITESYNC",
+  "rule_id": "F20",
+  "component": "Loader",
+  "error_text": "The following tables have duplicates:",
+  "root_cause": "The target rejected rows with duplicate primary keys.",
+  "resolution": "The document's alternative to rewinding: set the table's Attribute2 to T, after which it syncs the data by itself. Aegis has no action for this yet; a person does it. (Seeded from the error document, SUMMIT_PROD sheet; not a recorded incident.)",
+  "resolution_type": "manual",
+  "verification_outcome": "unverified",
+  "seeded": true,
+  "environment": "SUMMIT_PROD",
+  "source": "RiteSync error document, SUMMIT_PROD sheet"
+}

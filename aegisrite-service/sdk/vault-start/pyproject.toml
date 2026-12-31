@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aegis-vault-start"
+version = "0.1.0"
+description = "Reads an Aegis container's secrets from OCI Vault when it starts, then runs its command."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["oci>=2.194,<3"]
+
+[project.scripts]
+aegis-vault-start = "aegis_vault_start:run"
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "ruff>=0.7",
+  "mypy>=1.13",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aegis_vault_start"]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "RUF", "SIM", "C4"]
+ignore = ["S101", "E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106", "S108"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+packages = ["aegis_vault_start"]
+
+[[tool.mypy.overrides]]
+module = ["oci", "oci.*"]
+ignore_missing_imports = true

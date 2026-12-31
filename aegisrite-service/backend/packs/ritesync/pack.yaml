@@ -1,0 +1,7 @@
+# RiteSync's product pack: the actions Aegis may propose; its fault rules come from the
+# knowledge-base fault catalog, packs/ritesync/knowledge/catalog/faults/ (decision G5).
+# An Admin imports it from its file, RITESYNC.aegis-pack.json (`make export-pack PRODUCT=RITESYNC`
+# writes it from these sources). Bump the version whenever a rule (a fault's detection block or
+# action) or actions.yaml changes.
+product: RITESYNC
+version: "2026.10.7"

@@ -1,0 +1,70 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aegis-connector-sdk"
+version = "0.1.0"
+description = "Aegis connector SDK: the connector interface, manifest, event envelope, runner and conformance suite (TRD 9.6)."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "pydantic>=2.9,<3",
+  "pyyaml>=6,<7",
+  "jsonschema>=4.23,<5",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "pytest-asyncio>=0.24",
+  "pytest-cov>=5",
+  "ruff>=0.7",
+  "mypy>=1.13",
+  "types-PyYAML",
+  "types-jsonschema",
+]
+
+[project.scripts]
+aegis-connector = "aegis_connector.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aegis_connector"]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers"
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["aegis_connector"]
+branch = true
+
+[tool.coverage.report]
+# TRD section 19: 85% line coverage on core packages
+fail_under = 85
+show_missing = true
+skip_covered = true
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC", "RUF", "SIM", "PTH", "C4"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]
+# The conformance suite is made of assertions on purpose.
+"src/aegis_connector/testing/**" = ["S101"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+files = ["src", "tests"]
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+disallow_untyped_decorators = false

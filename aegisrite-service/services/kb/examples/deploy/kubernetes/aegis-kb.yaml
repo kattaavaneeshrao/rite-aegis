@@ -1,0 +1,138 @@
+# aegis-kb on Kubernetes: API, sync worker and a one-off migration Job.
+#
+#   kubectl create namespace knowledge
+#   kubectl -n knowledge create secret generic aegis-kb-secrets \
+#       --from-literal=AEGIS_KB_DATABASE_URL='postgresql+asyncpg://aegis_kb:...@db.internal:5432/aegis' \
+#       --from-literal=AEGIS_KB_MIGRATION_DATABASE_URL='postgresql+asyncpg://aegis:...@db.internal:5432/aegis' \
+#       --from-literal=AEGIS_KB_JWT_SECRET="$(openssl rand -hex 32)" \
+#       --from-literal=AEGIS_KB_EMBED_API_KEY='...'                 # only for a hosted embedding provider
+#   (S3: give the pods an identity with s3:ListBucket, GetObject, PutObject and DeleteObject on the bucket, or add
+#    AEGIS_KB_S3_ACCESS_KEY / AEGIS_KB_S3_SECRET_KEY to the Secret. pgvector: a DBA creates the extension and schema first.)
+#   (The readiness probe calls /readyz, which for a hosted embedding provider is a real call, reused for 30 seconds.)
+#   kubectl apply -f aegis-kb.yaml
+#   kubectl -n knowledge wait --for=condition=complete job/aegis-kb-migrate --timeout=300s
+#   kubectl -n knowledge exec deploy/aegis-kb-api -- aegis-kb doctor
+#
+# The parts (vector store, embedder, ...) are chosen in the ConfigMap, exactly as in a .env file: see
+# docs/guides/choosing-providers.md. Replace the image, hosts and sizes for your cluster. Nothing here has secrets in
+# it: credentials live in the Secret (use your secret manager's operator in production).
+#
+# Status: the file parses as valid YAML with the five objects below. It has NOT been validated against a Kubernetes
+# API server or applied to a cluster by the authors of this repository (the service and image it runs were verified
+# natively and in plain Docker). Validate it first, for example `kubectl apply --dry-run=server -f aegis-kb.yaml` or
+# kubeconform, and review it against your cluster's policies.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegis-kb-config
+  namespace: knowledge
+data:
+  AEGIS_KB_ENV: prod
+  AEGIS_KB_LOG_LEVEL: INFO
+  # --- which parts run ---------------------------------------------------------------------------------------
+  AEGIS_KB_METADATA_BACKEND: pg
+  AEGIS_KB_VECTOR_BACKEND: pgvector            # or qdrant | elasticsearch | opensearch
+  AEGIS_KB_PGVECTOR_SCHEMA: kb_vectors
+  AEGIS_KB_EMBED_BACKEND: openai               # or tei | ollama | cohere | gemini | bedrock | local
+  AEGIS_KB_EMBED_URL: https://api.openai.com/v1
+  AEGIS_KB_EMBED_MODEL: text-embedding-3-small
+  AEGIS_KB_RERANK_ENABLED: "false"
+  AEGIS_KB_OBJECT_BACKEND: s3                  # raw documents: use a bucket, not a pod volume
+  AEGIS_KB_S3_BUCKET: knowledge-raw
+  AEGIS_KB_S3_REGION: eu-west-1
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: aegis-kb-migrate
+  namespace: knowledge
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: OnFailure
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: migrate
+          image: registry.example.com/aegis-kb:0.1.0
+          args: ["migrate"]
+          envFrom:
+            - configMapRef: {name: aegis-kb-config}
+            - secretRef: {name: aegis-kb-secrets}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aegis-kb-api
+  namespace: knowledge
+  labels: {app.kubernetes.io/name: aegis-kb, app.kubernetes.io/component: api}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app.kubernetes.io/name: aegis-kb, app.kubernetes.io/component: api}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: aegis-kb, app.kubernetes.io/component: api}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: api
+          image: registry.example.com/aegis-kb:0.1.0
+          args: ["serve", "--port", "8000"]
+          ports: [{name: http, containerPort: 8000}]
+          envFrom:
+            - configMapRef: {name: aegis-kb-config}
+            - secretRef: {name: aegis-kb-secrets}
+          # liveness only checks the process; readiness checks the database, vector store, object store and model
+          livenessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 15, failureThreshold: 3}
+          readinessProbe: {httpGet: {path: /readyz, port: http}, periodSeconds: 10, failureThreshold: 3}
+          startupProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 3, failureThreshold: 30}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+          resources:
+            requests: {cpu: 250m, memory: 384Mi}
+            limits: {cpu: "1", memory: 768Mi}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aegis-kb-worker
+  namespace: knowledge
+  labels: {app.kubernetes.io/name: aegis-kb, app.kubernetes.io/component: worker}
+spec:
+  replicas: 1           # several are safe: a source is claimed by one worker at a time
+  selector:
+    matchLabels: {app.kubernetes.io/name: aegis-kb, app.kubernetes.io/component: worker}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: aegis-kb, app.kubernetes.io/component: worker}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: worker
+          image: registry.example.com/aegis-kb:0.1.0
+          args: ["worker"]
+          envFrom:
+            - configMapRef: {name: aegis-kb-config}
+            - secretRef: {name: aegis-kb-secrets}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {}}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aegis-kb
+  namespace: knowledge
+spec:
+  selector: {app.kubernetes.io/name: aegis-kb, app.kubernetes.io/component: api}
+  ports: [{name: http, port: 80, targetPort: http}]

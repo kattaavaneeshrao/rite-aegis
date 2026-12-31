@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "auto",
+    "implemented": true
+  },
+  "component": "Fusion BIP",
+  "description": "Fusion answers 502/503 for many tables at once, or its login check fails: Fusion is down or being patched.",
+  "item_id": "F02",
+  "kind": "fault",
+  "severity": "critical",
+  "source": "Blueprint F13",
+  "tier": "auto",
+  "title": "Fusion outage or quarterly patching",
+  "usual_fix": "Pause all re-queues for the environment instead of hammering Fusion, then release them in batches once two logins in a row succeed."
+}

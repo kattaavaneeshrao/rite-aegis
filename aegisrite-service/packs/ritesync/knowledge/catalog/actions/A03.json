@@ -1,0 +1,13 @@
+{
+  "attributes": {
+    "implemented": true,
+    "preview": "Run an initial (full) load of {table}",
+    "protective": false
+  },
+  "description": "Runs a full (initial) load of one table, replacing its data in the target. Tables over 1 million rows in Fusion need an approval first (runbook R3).",
+  "item_id": "A03",
+  "kind": "action",
+  "notes": "Precondition: The table isn't being extracted or loaded right now. Verification: The load finishes and the target's row count matches the source's. Rollback: None; an initial load replaces the table's data, so the next one restores it. Affects: RiteSync extraction worker, RiteSync loader, target table.",
+  "tier": "approve",
+  "title": "Initial load"
+}

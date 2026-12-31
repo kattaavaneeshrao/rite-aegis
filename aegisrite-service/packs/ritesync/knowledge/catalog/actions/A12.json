@@ -1,0 +1,10 @@
+{
+  "attributes": {
+    "implemented": false,
+    "protective": false
+  },
+  "item_id": "A12",
+  "kind": "action",
+  "tier": "approve",
+  "title": "Recycle DB pool"
+}

@@ -1,0 +1,12 @@
+# RiteSync vocabulary: when a query uses the term on the left, the synonyms on the right are added
+# to it before retrieval (TRD 10.3 step 2). Products can extend this; they cannot change prompts.
+terms:
+  bip: ["BI Publisher", "Fusion BIP"]
+  fusion: ["Oracle Fusion"]
+  xdm: ["BIP data model"]
+  wms: ["warehouse management source"]
+  sftp: ["staging filesystem"]
+  kafka: ["message queue", "consumer lag"]
+  loader: ["target load", "batch insert"]
+  ora-12899: ["value too large for column", "schema drift"]
+  ora-00257: ["archiver stuck", "archive log area full"]

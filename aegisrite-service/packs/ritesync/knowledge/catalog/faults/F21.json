@@ -1,0 +1,30 @@
+{
+  "attributes": {
+    "allowed_tiers": "investigate",
+    "implemented": true
+  },
+  "component": "Loader",
+  "description": "The target has duplicate ROW_ID rows.",
+  "detection": {
+    "enabled": true,
+    "entity": "entity_id",
+    "grouping_window_seconds": 900,
+    "match": {
+      "level": [
+        "error"
+      ],
+      "message_regex": "(?is)^(?=.*\\bROW_?ID\\b).*?The following tables have duplicates:?(?:\\s*(?P<entity_id>[A-Za-z0-9_$#]+))?"
+    },
+    "threshold": {
+      "count": 1,
+      "within_seconds": 60
+    }
+  },
+  "item_id": "F21",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Runbook R6",
+  "tier": "investigate",
+  "title": "Duplicates by ROW_ID",
+  "usual_fix": "A person decides: duplicates by ROW_ID need a manual decision, and rewinding the extraction time doesn't repair them (runbook R6). Aegis proposes no action."
+}

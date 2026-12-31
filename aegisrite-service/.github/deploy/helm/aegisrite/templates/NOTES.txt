@@ -1,0 +1,12 @@
+Aegis {{ .Values.image.tag }} is deployed to namespace {{ .Release.Namespace }} ({{ .Values.environment }}).
+
+  kubectl -n {{ .Release.Namespace }} get pods
+  kubectl -n {{ .Release.Namespace }} logs deploy/backend
+{{- if .Values.ingress.enabled }}
+
+API: http{{ if .Values.ingress.tlsSecret }}s{{ end }}://{{ .Values.ingress.host }}/api/v1
+{{- else }}
+
+No ingress (set the GitHub variable AEGIS_INGRESS_HOST to add one). From your machine:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/backend 8000:8000
+{{- end }}

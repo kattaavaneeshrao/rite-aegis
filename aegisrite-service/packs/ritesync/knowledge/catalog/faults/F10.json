@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "human",
+    "implemented": false
+  },
+  "component": "Extractor",
+  "description": "A report's incremental extract is wrong in a way that no re-queue or setting repairs.",
+  "item_id": "F10",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Runbook R7",
+  "tier": "human",
+  "title": "Report has an incremental issue",
+  "usual_fix": "A change in the code, by the report's owner (runbook R7). Aegis proposes no action and routes the incident to the owner."
+}

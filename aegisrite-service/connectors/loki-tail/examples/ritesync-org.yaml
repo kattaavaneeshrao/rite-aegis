@@ -1,0 +1,15 @@
+# RiteSync, read from the organization's Loki (the same one the org Grafana queries).
+# Needs Alloy to be shipping to it first: set LOKI_URL and AEGIS_ENV=dev in docker/observability/.env.
+apiVersion: aegis/v1
+kind: ConnectorInstance
+metadata:
+  id: ritesync-dev-loki
+  product: ritesync
+  environment: dev
+spec:
+  type: loki-tail
+  schedule: {interval: 5s, maxBackoff: 60s}
+  config:
+    url: http://132.145.153.37:3100     # no auth, no tenant
+    selector: '{job="rite-sync", env="dev"}'
+    batchLimit: 500

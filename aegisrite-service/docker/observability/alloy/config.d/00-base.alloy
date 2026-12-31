@@ -1,0 +1,63 @@
+// Shared plumbing. Alloy loads every *.alloy file in this directory as one configuration, so an
+// application is onboarded by adding one file (see ../templates/app-logs.alloy.example).
+//
+// Label scheme (low cardinality only, Loki indexes these):
+//   product    which product the line belongs to       e.g. ritesync, aegis
+//   env        environment                              e.g. LOCAL_STACK, STALLION_PROD
+//   component  the part of the product that wrote it   e.g. extractor, fusion-loader
+//   source     how the line reached us                  file | docker | journal
+//   level      debug | info | warn | error | fatal
+// High-cardinality values (trace_id, incident_id) are Loki structured metadata, never labels.
+
+logging {
+  level  = "warn"
+  format = "logfmt"
+}
+
+loki.write "default" {
+  endpoint {
+    url = sys.env("LOKI_URL")
+  }
+}
+
+// Every log line passes through here on its way to Loki, so nothing unredacted is stored (TRD 8.2 step 4).
+// Each stage replaces only the secret part (the capture group). Order matters: specific before generic.
+loki.process "redact" {
+  forward_to = [loki.write.default.receiver]
+
+  // JWTs
+  stage.replace {
+    expression = "(eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})"
+    replace    = "[REDACTED:JWT]"
+  }
+  // Bearer / Basic authorization values
+  stage.replace {
+    expression = "(?i)(?:bearer|basic)\\s+([A-Za-z0-9._~+/=-]{12,})"
+    replace    = "[REDACTED:TOKEN]"
+  }
+  // passwords, secrets, tokens, api keys as key=value, key: value or "key":"value"
+  stage.replace {
+    expression = "(?i)(?:password|passwd|pwd|secret|token|api[_-]?key|client[_-]?secret)[\"']?\\s*[:=]\\s*[\"']?([^\\s\"',;&}]{3,})"
+    replace    = "[REDACTED:SECRET]"
+  }
+  // credentials in URLs: scheme://user:password@host
+  stage.replace {
+    expression = "(?i)[a-z][a-z0-9+.-]*://[^\\s:/@]+:([^\\s@/]+)@"
+    replace    = "[REDACTED:URLPASS]"
+  }
+  // IBAN
+  stage.replace {
+    expression = "\\b([A-Z]{2}\\d{2}(?:\\s?[A-Z0-9]{4}){3,7}(?:\\s?[A-Z0-9]{1,3})?)\\b"
+    replace    = "[REDACTED:IBAN]"
+  }
+  // card-like numbers (13-16 digits, optional separators); the Luhn check runs in aegis-ingest
+  stage.replace {
+    expression = "\\b((?:\\d[ -]?){13,16})\\b"
+    replace    = "[REDACTED:CARD]"
+  }
+  // email addresses
+  stage.replace {
+    expression = "([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,})"
+    replace    = "[REDACTED:EMAIL]"
+  }
+}

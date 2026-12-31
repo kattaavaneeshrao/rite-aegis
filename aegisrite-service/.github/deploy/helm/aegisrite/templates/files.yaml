@@ -1,0 +1,98 @@
+{{- /* Files from the repository, copied into files/ by .github/deploy/scripts/sync-chart-files.sh. */ -}}
+{{- $policies := .Files.Glob "files/policies/aegis/**" }}
+{{- if not $policies }}
+{{- fail "files/ is empty: run .github/deploy/scripts/sync-chart-files.sh before helm" }}
+{{- end }}
+# The decision gate's policies, loaded by OPA from /policies/aegis (sub-folders kept through the
+# volume's items: ConfigMap keys can't hold a "/").
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegis-opa-policies
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "opa") | nindent 4 }}
+data:
+  {{- range $path, $_ := $policies }}
+  {{ trimPrefix "files/policies/aegis/" $path | replace "/" "__" }}: {{ $.Files.Get $path | toJson }}
+  {{- end }}
+---
+# Core's TLS wrapper and dynamic config (docker/core/).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegis-core-files
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "core") | nindent 4 }}
+data:
+  pg-tls.sh: {{ .Files.Get "files/core/pg-tls.sh" | toJson }}
+  development-sql.yaml: {{ .Files.Get "files/core/development-sql.yaml" | toJson }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegis-scripts
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "scripts") | nindent 4 }}
+data:
+  # docker/kafka/create-topics.sh: the detections topic, idempotently.
+  create-topics.sh: {{ .Files.Get "files/kafka/create-topics.sh" | toJson }}
+  # Runs a command with the environment of the container's main process (PID 1). An exec probe or a
+  # `kubectl exec` starts outside the image's start command, so it lacks the secrets that command read
+  # from OCI Vault; the main process has them (in memory, in its own environment).
+  #   kubectl exec deploy/worker -- python /scripts/app_env.py python -m app.cli ...
+  app_env.py: |
+    import os, sys
+
+    with open("/proc/1/environ", "rb") as f:
+        for item in f.read().split(b"\0"):
+            key, sep, value = item.partition(b"=")
+            if sep:
+                os.environb[key] = value
+    os.execvp(sys.argv[1], sys.argv[1:])
+  # Waits until each target answers: "deps" (the external PostgreSQL, Redis, Core, OPA and Kafka,
+  # from the settings), an http(s) URL (a 2xx answer) or host:port (a TCP connection). The init
+  # containers' depends_on; "waiting for <host>:<port>" in a pod's log names what it can't reach.
+  wait_for.py: |
+    import os, socket, sys, time, urllib.parse, urllib.request
+
+    def targets(args):
+        for arg in args:
+            if arg == "deps":
+                if os.environ.get("DATABASE_URL"):
+                    db = urllib.parse.urlsplit(os.environ["DATABASE_URL"])
+                    yield "tcp", db.hostname, db.port or 5432
+                else:
+                    yield "tcp", os.environ["POSTGRES_HOST"], int(os.environ["POSTGRES_PORT"])
+                yield "tcp", os.environ["REDIS_HOST"], int(os.environ["REDIS_PORT"])
+                host, port = os.environ["CORE_HOST"].rsplit(":", 1)
+                yield "tcp", host, int(port)
+                opa = urllib.parse.urlsplit(os.environ["OPA_URL"])
+                yield "tcp", opa.hostname, opa.port or (443 if opa.scheme == "https" else 80)
+                for server in os.environ["KAFKA_BOOTSTRAP_SERVERS"].split(","):
+                    host, port = server.strip().rsplit(":", 1)
+                    yield "tcp", host, int(port)
+            elif arg.startswith(("http://", "https://")):
+                yield "http", arg, None
+            else:
+                host, port = arg.rsplit(":", 1)
+                yield "tcp", host, int(port)
+
+    def answers(kind, target, port):
+        try:
+            if kind == "tcp":
+                socket.create_connection((target, port), timeout=3).close()
+            else:
+                urllib.request.urlopen(target, timeout=3).close()
+            return True
+        except Exception:
+            return False
+
+    for kind, target, port in list(targets(sys.argv[1:])):
+        name = target if kind == "http" else "%s:%s" % (target, port)
+        waited = 0
+        while not answers(kind, target, port):
+            if waited % 30 == 0:
+                print("waiting for " + name, flush=True)
+            time.sleep(2)
+            waited += 2
+        print(name + " is up", flush=True)

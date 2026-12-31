@@ -1,0 +1,161 @@
+# Shared defaults. values-dev.yaml and values-sit.yaml hold what differs per environment; the
+# pipeline sets image.repository and image.tag, and passes `settings` as a second values file.
+#
+# Service names below match the host names in .env.example (redis, kafka, core, opa, tei,
+# kb-api, backend), so the settings are the same as on Docker. Aegis's PostgreSQL is external
+# (one schema per environment); Core (Temporal) has its own in the cluster (core-db).
+#
+# No password, token or key is in these values or in the cluster: every pod that needs one reads it
+# from OCI Vault when it starts (settings.vault, .github/deploy/SETTINGS.md).
+
+environment: ""
+
+# Aegis's images: one private package in GitHub's registry, one tag per image and commit:
+#   ghcr.io/<owner>/<repo>:backend-<commit sha>   ...:kb-<commit sha>
+image:
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Written by the deploy job before each Helm run, from that job's own GITHUB_TOKEN (valid while the
+# job runs; the images then stay on the server). Not part of the release, and nothing is stored.
+imagePullSecrets:
+  - name: registry-pull
+
+# Every setting from GitHub, and the names of the Vault secrets each pod reads
+# (.github/deploy/scripts/aegis_env.py render). Part of the release, so
+# a rollback restores the settings with the pods. Required; for local helm lint / template, make
+# a sample with: python3 .github/deploy/scripts/aegis_env.py check --sample settings.json
+settings: {}
+
+# Empty: the cluster's default StorageClass. A volume can be made bigger later (not smaller)
+# when the StorageClass allows expansion (allowVolumeExpansion: true).
+storageClass: ""
+
+# Third-party images, pinned as in docker/docker-compose.yml.
+images:
+  kafka: apache/kafka:3.8.1
+  redis: redis:7.2.6-alpine
+  core: temporalio/auto-setup:1.29.7
+  coreDb: postgres:16.9-alpine
+  opa: openpolicyagent/opa:1.0.0-debug
+  qdrant: qdrant/qdrant:v1.19.1-unprivileged # runs as user 1000, not root
+  tei: ghcr.io/huggingface/text-embeddings-inference:cpu-1.9
+
+# ---- Aegis (image backend-<tag>) ----
+# One replica: the backend applies the database migrations when it starts.
+# nodePort: the backend's port on the server's 127.0.0.1, for the host's nginx (values-<env>.yaml);
+# empty keeps it inside the cluster.
+backend:
+  nodePort: ""
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { cpu: "1", memory: 512Mi }
+
+worker:
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { cpu: "1", memory: 512Mi }
+
+celeryWorker:
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 256Mi }
+
+celeryBeat:
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: 250m, memory: 256Mi }
+
+signals:
+  storage: 1Gi
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { cpu: "1", memory: 512Mi }
+
+# ---- Knowledge base (image kb-<tag>) ----
+# kb-api applies kb's migrations before it starts (an init container).
+kbApi:
+  resources:
+    requests: { cpu: 250m, memory: 384Mi }
+    limits: { cpu: "1", memory: 768Mi }
+
+kbWorker:
+  resources:
+    requests: { cpu: 100m, memory: 384Mi }
+    limits: { cpu: "1", memory: 768Mi }
+
+# Files kb-api and kb-worker share (KB_OBJECT_BACKEND=local). ReadWriteOnce keeps both pods on
+# one node; use ReadWriteMany with a StorageClass that offers it to let them spread.
+kbObjects:
+  storage: 5Gi
+  accessMode: ReadWriteOnce
+
+# ---- Supporting services ----
+# Turn one off to use your own instead, and point its address in the GitHub variables at it
+# (REDIS_HOST, KAFKA_BOOTSTRAP_SERVERS, KB_EMBED_BASE_URL).
+redis:
+  enabled: true
+  storage: 1Gi
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: 500m, memory: 192Mi }
+
+kafka:
+  enabled: true
+  storage: 10Gi
+  heapOpts: -Xms256m -Xmx512m
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { cpu: "1", memory: 1Gi }
+
+# Core is Temporal; its two databases (CORE_DB, CORE_VISIBILITY_DB) are on coreDb below.
+core:
+  resources:
+    requests: { cpu: 250m, memory: 384Mi }
+    limits: { cpu: "1", memory: 768Mi }
+
+# Core's own PostgreSQL (core-db.yaml). Its data stays across deploys and uninstalls.
+coreDb:
+  storage: 5Gi
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: "1", memory: 512Mi }
+
+opa:
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: 500m, memory: 256Mi }
+
+# Off: the knowledge base keeps its vectors in PostgreSQL (KB_VECTOR_BACKEND=pgvector). Turn it on
+# only with KB_VECTOR_BACKEND=qdrant and KB_QDRANT_BASE_URL=http://qdrant:6333.
+qdrant:
+  enabled: false
+  storage: 10Gi
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: "1", memory: 1Gi }
+
+# Embeddings on CPU. The first start downloads the model (about 2 GB for bge-m3) into its volume,
+# which can take many minutes; later starts take seconds.
+tei:
+  enabled: true
+  storage: 10Gi
+  startupMinutes: 30
+  resources:
+    requests: { cpu: 500m, memory: 2Gi }
+    limits: { cpu: "2", memory: 6Gi }
+
+# The backend's address from outside the cluster. The pipeline turns it on when the GitHub
+# variable AEGIS_INGRESS_HOST is set. Only the API's paths: the console (aegisrite-web) has its
+# own pipeline and can take "/" on the same host.
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  tlsSecret: ""
+  annotations: {}
+  paths:
+    - /api
+    - /.well-known
+    - /health

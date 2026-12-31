@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "inform",
+    "implemented": false
+  },
+  "component": "Backend API",
+  "description": null,
+  "item_id": "F34",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Code",
+  "tier": "inform",
+  "title": "Sign-in storms and calls to open endpoints",
+  "usual_fix": null
+}

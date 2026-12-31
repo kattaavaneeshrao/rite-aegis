@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "inform",
+    "implemented": true
+  },
+  "component": "Data",
+  "description": "A reconciliation scan found rows in the target that were deleted at the source.",
+  "item_id": "F28",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Runbook sheet",
+  "tier": "inform",
+  "title": "Deletes not carried to the target",
+  "usual_fix": "A person removes those rows from the target; Sentinel cannot delete target rows yet."
+}

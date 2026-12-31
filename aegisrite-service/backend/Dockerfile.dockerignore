@@ -1,0 +1,19 @@
+# The backend image is built from the repository root; send only what it uses.
+*
+!backend/
+!sdk/connector/
+!sdk/redaction/
+!sdk/vault-start/
+!connectors/loki-tail/
+!packs/
+
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/*.egg-info/
+**/tests/
+**/.env
+**/.env.*
+backend/DNSCache

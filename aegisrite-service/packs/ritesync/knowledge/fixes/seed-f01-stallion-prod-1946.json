@@ -1,0 +1,15 @@
+{
+  "fix_id": "seed-f01-stallion-prod-1946",
+  "title": "Seeded from the error document: F01 502 Bad Gateway, request 1946 (STALLION_PROD)",
+  "product": "RITESYNC",
+  "rule_id": "F01",
+  "component": "Fusion BIP",
+  "error_text": "502 Error: Bad Gateway",
+  "root_cause": "Fusion BI Publisher returned 502 Bad Gateway for the table's extract: a short failure on the Fusion side. The table's data was not affected, only that run failed.",
+  "resolution": "The table's ATTRIBUTE9 is FULL REFRESH, so it was re-queued as an initial load: UPDATE RITE_MASTER_SYNC SET request_type = 'IntialLoad' WHERE REQUEST_ID IN (1946); Aegis's action: A01 with load_type IntialLoad. (Seeded from the error document, STALLION_PROD sheet; not a recorded incident.)",
+  "resolution_type": "action",
+  "verification_outcome": "unverified",
+  "seeded": true,
+  "environment": "STALLION_PROD",
+  "source": "RiteSync error document, STALLION_PROD sheet"
+}

@@ -1,0 +1,199 @@
+rules:
+  - id: aegis.python.yaml-unsafe-loader
+    languages: [python]
+    severity: ERROR
+    message: Use yaml.safe_load or explicitly select SafeLoader for untrusted YAML.
+    pattern-either:
+      - pattern: yaml.unsafe_load(...)
+      - pattern: yaml.unsafe_load_all(...)
+      - pattern: yaml.load(..., Loader=yaml.Loader, ...)
+      - pattern: yaml.load(..., Loader=yaml.UnsafeLoader, ...)
+      - patterns:
+          - pattern: yaml.load($DATA, ...)
+          - pattern-not: yaml.load($DATA, $LOADER, ...)
+          - pattern-not: yaml.load(..., Loader=$LOADER, ...)
+  - id: aegis.python.tls-verification-disabled
+    languages: [python]
+    severity: ERROR
+    message: Enable TLS certificate verification for requests.
+    pattern-either:
+      - pattern: requests.get(..., verify=False, ...)
+      - pattern: requests.post(..., verify=False, ...)
+      - pattern: requests.request(..., verify=False, ...)
+      - pattern: httpx.Client(..., verify=False, ...)
+      - pattern: httpx.AsyncClient(..., verify=False, ...)
+      - pattern: ssl._create_unverified_context(...)
+  - id: aegis.python.dynamic-sql
+    languages: [python]
+    severity: ERROR
+    message: Pass data as SQL parameters instead of building the query with string formatting.
+    patterns:
+      - pattern-either:
+          - pattern: $CURSOR.execute($QUERY, ...)
+          - pattern: $CURSOR.executemany($QUERY, ...)
+      - metavariable-pattern:
+          metavariable: $QUERY
+          pattern-either:
+            - pattern-regex: '(?i)^(?:f|fr|rf)["\x27]'
+            - pattern: $LEFT + $RIGHT
+            - pattern: $FORMAT % $VALUES
+            - pattern: $FORMAT.format(...)
+  - id: aegis.python.weak-hash
+    languages: [python]
+    severity: WARNING
+    message: Avoid MD5 and SHA-1 for security-sensitive hashing.
+    pattern-either:
+      - pattern: hashlib.md5(...)
+      - pattern: hashlib.sha1(...)
+      - pattern: hashlib.new("md5", ...)
+      - pattern: hashlib.new("sha1", ...)
+  - id: aegis.python.dynamic-code
+    languages: [python]
+    severity: ERROR
+    message: Review dynamic code evaluation and avoid passing untrusted input to it.
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+  - id: aegis.python.shell-execution
+    languages: [python]
+    severity: ERROR
+    message: Use a subprocess argument list with shell execution disabled.
+    pattern-either:
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+      - patterns:
+          - pattern: subprocess.$CALL(..., shell=True, ...)
+          - metavariable-regex:
+              metavariable: $CALL
+              regex: '^(Popen|run|call|check_call|check_output)$'
+  - id: aegis.python.unsafe-deserialization
+    languages: [python]
+    severity: ERROR
+    message: Only deserialize data from a trusted source with this API.
+    pattern-either:
+      - pattern: pickle.load(...)
+      - pattern: pickle.loads(...)
+      - pattern: dill.load(...)
+      - pattern: dill.loads(...)
+      - pattern: marshal.loads(...)
+      - pattern: shelve.open(...)
+  - id: aegis.python.unsafe-temp-file
+    languages: [python]
+    severity: WARNING
+    message: Use tempfile.mkstemp or NamedTemporaryFile to create the file safely.
+    pattern: tempfile.mktemp(...)
+  - id: aegis.javascript.dom-html-assignment
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Review this HTML assignment and use textContent for plain text.
+    patterns:
+      - pattern: $ELEMENT.innerHTML = $VALUE
+      - pattern-not: $ELEMENT.innerHTML = "..."
+  - id: aegis.javascript.raw-html
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Review raw HTML rendering and sanitize untrusted input before rendering.
+    pattern-either:
+      - pattern: document.write(...)
+      - pattern: document.writeln(...)
+      - pattern: <$TAG ... dangerouslySetInnerHTML={$VALUE} ... />
+  - id: aegis.javascript.dynamic-code
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Review dynamic code evaluation and avoid passing untrusted input to it.
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+  - id: aegis.javascript.shell-execution
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Prefer an argument list without shell execution.
+    pattern-either:
+      - pattern: child_process.exec(...)
+      - pattern: child_process.execSync(...)
+      - pattern: require("node:child_process").exec(...)
+      - pattern: require("node:child_process").execSync(...)
+  - id: aegis.javascript.tls-verification-disabled
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Enable TLS certificate verification.
+    pattern: '({ ..., rejectUnauthorized: false, ... })'
+  - id: aegis.javascript.weak-hash
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Avoid MD5 and SHA-1 for security-sensitive hashing.
+    pattern-either:
+      - pattern: crypto.createHash("md5", ...)
+      - pattern: crypto.createHash("sha1", ...)
+      - pattern: require("node:crypto").createHash("md5", ...)
+      - pattern: require("node:crypto").createHash("sha1", ...)
+  - id: aegis.java.dynamic-sql
+    languages: [java]
+    severity: ERROR
+    message: Use a PreparedStatement and pass data as SQL parameters.
+    patterns:
+      - pattern-either:
+          - pattern: $STATEMENT.execute($QUERY, ...)
+          - pattern: $STATEMENT.executeQuery($QUERY)
+          - pattern: $STATEMENT.executeUpdate($QUERY, ...)
+          - pattern: $STATEMENT.executeLargeUpdate($QUERY, ...)
+      - metavariable-pattern:
+          metavariable: $QUERY
+          pattern: $LEFT + $RIGHT
+  - id: aegis.java.shell-execution
+    languages: [java]
+    severity: ERROR
+    message: Review command execution and validate the program and arguments.
+    pattern: Runtime.getRuntime().exec(...)
+  - id: aegis.java.unsafe-deserialization
+    languages: [java]
+    severity: ERROR
+    message: Avoid deserializing untrusted objects with ObjectInputStream.
+    pattern: new ObjectInputStream(...)
+  - id: aegis.java.weak-hash
+    languages: [java]
+    severity: WARNING
+    message: Avoid MD5 and SHA-1 for security-sensitive hashing.
+    patterns:
+      - pattern: MessageDigest.getInstance($ALGORITHM, ...)
+      - metavariable-regex:
+          metavariable: $ALGORITHM
+          regex: '(?i)^"(?:md5|sha-?1)"$'
+  - id: aegis.go.dynamic-sql
+    languages: [go]
+    severity: ERROR
+    message: Pass data as SQL parameters instead of building the query with string formatting.
+    patterns:
+      - pattern-either:
+          - pattern: $DB.Query($QUERY, ...)
+          - pattern: $DB.QueryRow($QUERY, ...)
+          - pattern: $DB.Exec($QUERY, ...)
+          - pattern: $DB.QueryContext($CTX, $QUERY, ...)
+          - pattern: $DB.QueryRowContext($CTX, $QUERY, ...)
+          - pattern: $DB.ExecContext($CTX, $QUERY, ...)
+      - metavariable-pattern:
+          metavariable: $QUERY
+          pattern-either:
+            - pattern: fmt.Sprintf(...)
+            - pattern: $LEFT + $RIGHT
+  - id: aegis.go.shell-execution
+    languages: [go]
+    severity: ERROR
+    message: Prefer calling a program directly with an argument list.
+    pattern-either:
+      - pattern: exec.Command("sh", "-c", ...)
+      - pattern: exec.Command("bash", "-c", ...)
+      - pattern: exec.CommandContext($CTX, "sh", "-c", ...)
+      - pattern: exec.CommandContext($CTX, "bash", "-c", ...)
+  - id: aegis.go.tls-verification-disabled
+    languages: [go]
+    severity: ERROR
+    message: Enable TLS certificate verification.
+    pattern: 'tls.Config{..., InsecureSkipVerify: true, ...}'
+  - id: aegis.go.weak-hash
+    languages: [go]
+    severity: WARNING
+    message: Avoid MD5 and SHA-1 for security-sensitive hashing.
+    pattern-either:
+      - pattern: import "crypto/md5"
+      - pattern: import "crypto/sha1"

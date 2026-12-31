@@ -1,0 +1,87 @@
+{
+  "$defs": {
+    "GateResult": {
+      "additionalProperties": false,
+      "properties": {
+        "outcome": {
+          "enum": [
+            "HOLD",
+            "SHADOW",
+            "NEEDS_APPROVAL",
+            "NO_ACTION",
+            "RUN"
+          ],
+          "title": "Outcome",
+          "type": "string"
+        },
+        "check": {
+          "maximum": 10,
+          "minimum": 0,
+          "title": "Check",
+          "type": "integer"
+        },
+        "reason": {
+          "minLength": 1,
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "outcome",
+        "check",
+        "reason"
+      ],
+      "title": "GateResult",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "The gate's answer. In Shadow, `would_be` says what checks 5-10 would have decided.",
+  "properties": {
+    "outcome": {
+      "enum": [
+        "HOLD",
+        "SHADOW",
+        "NEEDS_APPROVAL",
+        "NO_ACTION",
+        "RUN"
+      ],
+      "title": "Outcome",
+      "type": "string"
+    },
+    "check": {
+      "maximum": 10,
+      "minimum": 0,
+      "title": "Check",
+      "type": "integer"
+    },
+    "reason": {
+      "minLength": 1,
+      "title": "Reason",
+      "type": "string"
+    },
+    "policy_version": {
+      "default": "unknown",
+      "title": "Policy Version",
+      "type": "string"
+    },
+    "would_be": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GateResult"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "required": [
+    "outcome",
+    "check",
+    "reason"
+  ],
+  "title": "Decision",
+  "type": "object"
+}

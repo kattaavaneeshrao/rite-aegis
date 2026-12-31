@@ -1,0 +1,63 @@
+# How PWP's log lines map onto the signal envelope (decision G4, detection plan section 5).
+#
+# For each field the first source that gives a value wins: a stream label, then a field of the
+# line when the line is JSON, then the `value` group of a regex over the line.
+#
+# DRAFT, written on 9 Nov 2026 from PWP's two jobs, last 24 hours:
+# - pwp-service (pwp-dev's Loki; the same lines are pwp-svc on the organization's Loki): the
+#   Spring Boot backend. Every line is a JSON object (logstash encoder): timestamp, message,
+#   level, logger_name, thread_name, app, traceId, userId, apiName, plus per-event fields such as
+#   invoiceNumber and runId. pwp-dev labels its streams env, host, job, level, service and
+#   service_name (no traceId label: the JSON's traceId is used).
+# - pwp-web (pwp-dev): the web server's access log, plain text in the combined format,
+#   '10.89.0.87 - - [09/Nov/2026:09:30:31 +0000] "GET / HTTP/1.1" 200 51419 "-" "Mozilla/..."',
+#   labelled level=info whatever the status, so its HTTP status is an attribute (http_status) for
+#   rules to match 5xx on.
+# Only INFO lines were seen, so the level spellings below are Logback's, not observed. The level
+# and logger regexes are for a service that logs plain text (Spring's default console format).
+product: PWP
+
+fields:
+  level:
+    labels: [level]
+    json: [level]
+    # "2026-11-09 08:35:46.274  ERROR 1 --- [nio-8083-exec-6] c.r.p.s.HoldSyncService : ..."
+    regex: '^(?:\d{4}-\d{2}-\d{2}[ T][0-9:.,]+Z?\s+)?(?P<value>TRACE|DEBUG|INFO|WARNING|WARN|ERROR|FATAL)\b'
+  component:
+    labels: [service_name, service, job]
+    json: [app]
+  entity:
+    # The invoice a line is about (hold sync, AR matching).
+    labels: [invoice_number]
+    json: [invoiceNumber, arInvoice]
+  request_id:
+    labels: [traceId, trace_id]
+    json: [traceId, requestId, request_id]
+
+# Copied into data.attributes, so rules (detection blocks in the kb catalog) can match on them.
+attributes:
+  api:
+    json: [apiName]
+  logger:
+    json: [logger_name]
+    # "... ERROR 1 --- [nio-8083-exec-6] c.r.p.s.HoldSyncService : ..."
+    regex: '\]\s+(?P<value>[\w.$]+)\s+:'
+  run_id:
+    json: [runId]
+  error_code:
+    labels: [error_code]
+    json: [errorCode, error_code]
+  # The hold sync's own count of rows it could not process ("errors": 0 on a clean run).
+  sync_errors:
+    json: [errors]
+  # pwp-web's access log: the status after the request, '"GET / HTTP/1.1" 200 51419'.
+  http_status:
+    regex: 'HTTP/[0-9.]+"\s+(?P<value>[1-5][0-9]{2})\s'
+
+# Levels are lower-cased; these spellings are folded into debug, info, warn, error or fatal.
+levels:
+  trace: debug
+  warning: warn
+  err: error
+  severe: error
+  critical: fatal

@@ -1,0 +1,56 @@
+// Template: ship one application's logs. To onboard a product:
+//   1. copy this file into ../config.d/ as NN-logs-<product>.alloy (the ".example" suffix removed)
+//   2. replace every <PLACEHOLDER>
+//   3. `docker compose restart alloy` (or send Alloy a reload: POST /-/reload on its UI port)
+//
+// Per-application answers you need first (see docs/observability.md, "Onboarding an application"):
+//   where the logs are, their format, the product / env / component names, whether an agent may run there.
+
+local.file_match "<PRODUCT>" {
+  path_targets = [{
+    __path__  = "<LOG PATH GLOB, e.g. /var/log/apps/<product>/*.log>",
+    product   = "<PRODUCT, e.g. ritesync>",
+    env       = "<ENVIRONMENT, e.g. STALLION_PROD>",
+    source    = "file",
+  }]
+}
+
+loki.source.file "<PRODUCT>" {
+  targets    = local.file_match.<PRODUCT>.targets
+  forward_to = [loki.process.<PRODUCT>.receiver]
+}
+
+loki.process "<PRODUCT>" {
+  // every line ends in loki.process.redact (defined in 00-base.alloy): nothing is stored unredacted
+  forward_to = [loki.process.redact.receiver]
+
+  // --- JSON logs: keep this block, adjust the field names -----------------------------------------
+  stage.json {
+    expressions = { ts = "ts", level = "level", component = "component", trace_id = "trace_id" }
+  }
+  stage.timestamp {
+    source = "ts"
+    format = "RFC3339Nano"
+  }
+
+  // --- plain-text logs: use this instead of stage.json -----------------------------------------------
+  // stage.regex {
+  //   expression = "^(?P<ts>\\S+ \\S+) (?P<level>[A-Z]+) \\[(?P<component>[^\\]]+)\\] (?P<msg>.*)$"
+  // }
+  // stage.timestamp {
+  //   source = "ts"
+  //   format = "2006-01-02 15:04:05"
+  //   location = "UTC"
+  // }
+
+  // low-cardinality fields become labels; ids stay structured metadata
+  stage.labels {
+    values = { level = "", component = "" }
+  }
+  stage.structured_metadata {
+    values = { trace_id = "" }
+  }
+}
+
+// Docker containers instead of files: use app-logs-docker.alloy.example (tested).
+// systemd journal: loki.source.journal (not tested).

@@ -1,0 +1,13 @@
+{
+  "attributes": {
+    "implemented": true,
+    "preview": "Re-queue {table} with {load_type|its configured load type}",
+    "protective": false
+  },
+  "description": "Re-queues one table's extraction so that its held batches are processed again, as an initial or incremental load.",
+  "item_id": "A01",
+  "kind": "action",
+  "notes": "Precondition: The table isn't being extracted or loaded right now. Verification: The table's next run finishes without the error. Rollback: None needed; a re-queue only runs the extraction again. Affects: RiteSync extraction worker.",
+  "tier": "auto",
+  "title": "Re-queue table"
+}

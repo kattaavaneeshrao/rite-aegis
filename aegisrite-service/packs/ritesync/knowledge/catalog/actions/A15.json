@@ -1,0 +1,10 @@
+{
+  "attributes": {
+    "implemented": true,
+    "protective": false
+  },
+  "item_id": "A15",
+  "kind": "action",
+  "tier": "approve",
+  "title": "Release table from hold"
+}

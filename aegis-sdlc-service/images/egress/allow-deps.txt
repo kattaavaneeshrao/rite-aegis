@@ -1,0 +1,10 @@
+# Package mirrors the deps container may reach through its proxy.
+pypi.org
+files.pythonhosted.org
+registry.npmjs.org
+repo.maven.apache.org
+repo1.maven.org
+plugins.gradle.org
+services.gradle.org
+proxy.golang.org
+sum.golang.org

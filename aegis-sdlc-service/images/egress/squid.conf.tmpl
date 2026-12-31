@@ -1,0 +1,22 @@
+# Rendered by entrypoint.sh. The only rule is the domain allow-list; everything else is denied.
+# TLS tunnels (CONNECT :443) only: every allowed host serves HTTPS, and plain HTTP would let a
+# package be swapped in transit.
+http_port 3128
+# -n: match host names only. Without it squid reverse-resolves a raw IP and would let one through whose
+# PTR record claims an allowed name (an attacker controls the reverse DNS of its own addresses).
+acl allowed dstdomain -n "__ALLOW_FILE__"
+acl raw_ip dstdom_regex -n ^[0-9.]+$ ^\[?[0-9a-fA-F:]*:[0-9a-fA-F:.]*\]?$
+acl SSL_ports port 443
+acl CONNECT method CONNECT
+http_access deny !CONNECT
+http_access deny !SSL_ports
+http_access deny raw_ip
+http_access allow CONNECT allowed
+http_access deny all
+cache deny all
+forwarded_for delete
+pid_filename none
+coredump_dir /tmp
+access_log stdio:/dev/stdout
+cache_log stdio:/dev/stderr
+shutdown_lifetime 1 seconds

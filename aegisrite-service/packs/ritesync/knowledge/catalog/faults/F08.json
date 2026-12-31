@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "auto, approve",
+    "implemented": true
+  },
+  "component": "Extractor",
+  "description": "The table has not been extracted within its sync frequency (plus tolerance). If many tables are late at once, the extractor itself is lagging.",
+  "item_id": "F08",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Blueprint F7",
+  "tier": "auto",
+  "title": "Table overdue",
+  "usual_fix": "Re-queue the late table; if many are late, restart the extractor (with approval)."
+}

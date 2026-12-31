@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "inform",
+    "implemented": false
+  },
+  "component": "Web console",
+  "description": null,
+  "item_id": "F35",
+  "kind": "fault",
+  "severity": "low",
+  "source": "Code",
+  "tier": "inform",
+  "title": "Browser errors",
+  "usual_fix": null
+}

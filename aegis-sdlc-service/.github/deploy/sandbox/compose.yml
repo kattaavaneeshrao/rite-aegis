@@ -1,0 +1,77 @@
+# SDLC-Service's sandbox on the k3s server, under Docker: sandboxd (it owns the Docker socket and
+# starts a workspace container per work item) and the two allow-list egress proxies. Installed by
+# infra as /u01/sdlc-sandbox/compose.yml (root-owned) and run only by sdlc-sandbox-deploy, which
+# fills in TAG, DOCKER_GID and SDLC_SANDBOX_IMAGES (deploy.env) next to infra's sandbox.env.
+# The socket is root on the server: see aegisrite-service's .github/deploy/EXCEPTIONS.md (exception 6).
+name: sdlc-sandbox
+
+x-egress: &egress
+  image: ${SDLC_IMAGE:?}:egress-${TAG:?}
+  pull_policy: never
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+
+networks:
+  # `internal: true`: no route out; only the proxies also join `outbound`
+  sdlc-sb-ws:
+    name: sdlc-sb-ws
+    internal: true
+  sdlc-sb-deps:
+    name: sdlc-sb-deps
+    internal: true
+  outbound: {}
+  control: {}
+
+services:
+  sdlc-egress-ws:
+    <<: *egress
+    environment:
+      EGRESS_ALLOW: allow-ws.txt
+    networks: [outbound, sdlc-sb-ws]
+
+  sdlc-egress-deps:
+    <<: *egress
+    environment:
+      EGRESS_ALLOW: allow-deps.txt
+    networks: [outbound, sdlc-sb-deps]
+
+  sandboxd:
+    image: ${SDLC_IMAGE:?}:service-${TAG:?}
+    pull_policy: never
+    command: ["sandboxd"]
+    restart: unless-stopped
+    environment:
+      SDLC_APP_ENV: ${SDLC_APP_ENV:?}
+      SDLC_SANDBOX_IMAGES: ${SDLC_SANDBOX_IMAGES:?}
+      # the token the API presents, read from OCI Vault when sandboxd starts, signed in as the server
+      OCI_VAULT_OCID: ${OCI_VAULT_OCID:?}
+      OCI_SECRET_PREFIX: ${OCI_SECRET_PREFIX:-}
+      OCI_REGION: ${OCI_REGION:-}
+      VAULT_SECRETS: SDLC_SANDBOX_TOKEN=${SANDBOX_TOKEN_NAME:-SDLC-SANDBOX-TOKEN}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    # the socket's group, not root
+    group_add: ["${DOCKER_GID:?}"]
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # k3s's pod-network address on this server (10.42.0.1:17410): the API and worker pods reach it,
+    # nothing outside the server does
+    ports:
+      - "${SANDBOX_BIND:?}:8080"
+    networks: [control]
+    depends_on:
+      sdlc-egress-ws:
+        condition: service_started
+      sdlc-egress-deps:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 30

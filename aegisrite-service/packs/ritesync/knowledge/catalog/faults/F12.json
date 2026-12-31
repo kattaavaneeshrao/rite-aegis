@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "approve",
+    "implemented": true
+  },
+  "component": "Kafka / ZooKeeper",
+  "description": "A pipeline service (Kafka or ZooKeeper, the loader, the extractor or the backend) is stopped, so extracted files are not being loaded.",
+  "item_id": "F12",
+  "kind": "fault",
+  "severity": "high",
+  "source": "Infra",
+  "tier": "approve",
+  "title": "Service stopped or port closed",
+  "usual_fix": "Restart the service (ZooKeeper before Kafka), with approval, and check it comes back."
+}

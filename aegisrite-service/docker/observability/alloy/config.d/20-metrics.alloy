@@ -1,0 +1,29 @@
+// Metrics. Everything goes to Prometheus by remote write (TRD 8.1 step 6), so the same pipeline works
+// against the platform team's Prometheus. Targets carry the same product / env labels as logs.
+
+prometheus.remote_write "default" {
+  endpoint {
+    url = sys.env("PROMETHEUS_URL")
+  }
+}
+
+// Alloy's own metrics
+prometheus.exporter.self "alloy" {}
+
+prometheus.scrape "alloy" {
+  targets    = prometheus.exporter.self.alloy.targets
+  forward_to = [prometheus.remote_write.default.receiver]
+  job_name   = "alloy-self"
+}
+
+// Sample application metrics
+prometheus.scrape "sample" {
+  targets = [{
+    __address__ = "sample-app:9100",
+    product     = "sample",
+    env         = sys.env("AEGIS_ENV"),
+  }]
+  forward_to      = [prometheus.remote_write.default.receiver]
+  job_name        = "sample-app"
+  scrape_interval = "15s"
+}

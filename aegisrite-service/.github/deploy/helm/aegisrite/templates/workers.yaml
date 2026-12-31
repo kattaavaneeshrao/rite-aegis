@@ -1,0 +1,78 @@
+{{- $img := include "aegis.image" (dict "ctx" $ "component" "backend") }}
+{{- /*
+  The backend image's other processes, each waiting for the backend (which applies the
+  migrations) as in docker/docker-compose.yml:
+    worker         incident workflows, the agents, approvals and the executor
+    celery-worker  housekeeping tasks (retention, notifications)
+    celery-beat    starts them on schedule; exactly one, so Recreate
+*/ -}}
+{{- $workers := list
+  (dict "name" "worker" "command" (list "python" "-m" "app.worker") "keys" true "strategy" "RollingUpdate" "resources" .Values.worker.resources
+        "probe" (dict "exec" (dict "command" (list "python" "-c" "import os, urllib.request as u; u.urlopen('http://localhost:%s/' % os.environ['WORKER_METRICS_PORT'], timeout=3)")) "periodSeconds" 10 "timeoutSeconds" 5 "failureThreshold" 5))
+  (dict "name" "celery-worker" "command" (list "celery" "-A" "app.celery_app" "worker" "--loglevel=INFO" "--concurrency=1") "keys" true "strategy" "RollingUpdate" "resources" .Values.celeryWorker.resources
+        "probe" (dict "exec" (dict "command" (list "sh" "-c" "python /scripts/app_env.py celery -A app.celery_app inspect ping --timeout 5 | grep -q pong")) "periodSeconds" 60 "timeoutSeconds" 20 "failureThreshold" 3))
+  (dict "name" "celery-beat" "command" (list "celery" "-A" "app.celery_app" "beat" "--loglevel=INFO" "--schedule" "/tmp/celerybeat-schedule") "keys" false "strategy" "Recreate" "resources" .Values.celeryBeat.resources
+        "probe" (dict "exec" (dict "command" (list "python" "/scripts/app_env.py" "python" "-c" "import glob, sys; from app.celery_app import celery_app; c = celery_app.connection(); c.ensure_connection(max_retries=1); c.release(); sys.exit(0 if glob.glob('/tmp/celerybeat-schedule*') else 1)")) "periodSeconds" 60 "timeoutSeconds" 20 "failureThreshold" 3))
+}}
+{{- range $i, $w := $workers }}
+{{- if $i }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $w.name }}
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" $w.name) | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: {{ $w.strategy }}
+  selector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" $ "name" $w.name) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aegis.labels" (dict "ctx" $ "name" $w.name) | nindent 8 }}
+        {{- include "aegis.vaultLabel" $ | nindent 8 }}
+      annotations:
+        {{- include "aegis.appChecksum" $ | nindent 8 }}
+    spec:
+      {{- include "aegis.podCommon" $ | nindent 6 }}
+      securityContext:
+        {{- include "aegis.podSecurity" $ | nindent 8 }}
+      initContainers:
+        {{- include "aegis.waitForBackend" $ | nindent 8 }}
+      containers:
+        - name: {{ $w.name }}
+          image: {{ $img }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          # args, not command: the image's ENTRYPOINT (aegis-vault-start) reads the secrets first
+          args:
+            {{- toYaml $w.command | nindent 12 }}
+          {{- include "aegis.envFrom" $ | nindent 10 }}
+          {{- include "aegis.backendVault" (dict "ctx" $ "keys" $w.keys) | nindent 10 }}
+          startupProbe:
+            {{- toYaml (merge (dict "periodSeconds" 10 "failureThreshold" 30) (omit $w.probe "periodSeconds" "failureThreshold")) | nindent 12 }}
+          livenessProbe:
+            {{- toYaml $w.probe | nindent 12 }}
+          resources:
+            {{- toYaml $w.resources | nindent 12 }}
+          securityContext:
+            {{- include "aegis.containerSecurity" $ | nindent 12 }}
+          volumeMounts:
+            # app_env.py: the celery probes need the settings, and with them the secrets
+            - name: scripts
+              mountPath: /scripts
+            {{- if $w.keys }}
+            {{- include "aegis.keyMounts" $ | nindent 12 }}
+            {{- else }}
+            - name: db-ca
+              mountPath: /run/secrets/db
+              readOnly: true
+            {{- end }}
+      volumes:
+        {{- include "aegis.keyVolumes" $ | nindent 8 }}
+        {{- include "aegis.scriptsVolume" $ | nindent 8 }}
+{{- end }}

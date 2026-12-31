@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "auto",
+    "implemented": true
+  },
+  "component": "Any",
+  "description": "The same table kept failing at the same watermark: retrying is not fixing it. Fusion and network errors get one more try (4 in all); a data or schema error stops after 2, because the same retry fails the same way.",
+  "item_id": "F29",
+  "kind": "fault",
+  "severity": "high",
+  "source": "Blueprint F12",
+  "tier": "auto",
+  "title": "Same table kept failing at the same watermark",
+  "usual_fix": "Stop retrying and put the table OnHold (circuit breaker); a person looks at it."
+}

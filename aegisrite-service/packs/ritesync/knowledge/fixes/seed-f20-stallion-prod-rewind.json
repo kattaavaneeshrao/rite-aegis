@@ -1,0 +1,15 @@
+{
+  "fix_id": "seed-f20-stallion-prod-rewind",
+  "title": "Seeded from the error document: F20 duplicates by primary key, extraction time rewound (STALLION_PROD)",
+  "product": "RITESYNC",
+  "rule_id": "F20",
+  "component": "Loader",
+  "error_text": "The following tables have duplicates:",
+  "root_cause": "The target rejected rows with duplicate primary keys: the batch had been loaded twice.",
+  "resolution": "Only because the duplicates were by primary key: set EXTRACTION_TIME back about 2 days, request_type to IncrementalLoad and SYNC_PERIOD to the current GMT time, and enabled the ROW_ID. UPDATE RITE_MASTER_SYNC SET EXTRACTION_TIME = TO_TIMESTAMP('<2 days ago>', 'YYYY-MM-DD HH24:MI:SS.FF'), request_type = 'IncrementalLoad', sync_period = '<GMT now>' WHERE request_id IN (...); commit; The next incremental load repaired the rows. Aegis's action: A04 (rewind watermark, at most 48 hours). (Seeded from the error document, STALLION_PROD sheet; not a recorded incident.)",
+  "resolution_type": "action",
+  "verification_outcome": "unverified",
+  "seeded": true,
+  "environment": "STALLION_PROD",
+  "source": "RiteSync error document, STALLION_PROD sheet"
+}

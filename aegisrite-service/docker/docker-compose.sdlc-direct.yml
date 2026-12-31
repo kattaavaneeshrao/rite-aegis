@@ -1,0 +1,35 @@
+# DEVELOPMENT ONLY: the SDLC service and the Aegis backend call each other directly, with no Public API gateway between them.
+#
+# The base file (docker-compose.yml) is the safe wiring: the SDLC services are on `sdlc-net`, which the Aegis backend is not on,
+# they call Aegis only through the gateway, and the gateway is the service's only registered client. That needs the gateway
+# (profile `sdlc-gateway`: its key, its repositories.json). For a laptop without the gateway, `make sdlc-up` adds this file:
+#   - the service's containers also join `default`, so the backend and sdlc-api reach each other by name;
+#   - the service calls Aegis at SDLC_AEGIS_BASE_URL (audience SDLC_CLIENT_ID) instead of the gateway;
+#   - sdlc-register registers Aegis (SDLC_CLIENT_ID, SDLC_AEGIS_WEBHOOK_URL, SDLC_AEGIS_JWKS_URL) as the service's client,
+#     which skips the gateway's checks (allow-list, daily limit, approval).
+# Never use it where the gateway is deployed (the gateway's checks are then bypassable): `make sdlc-gateway-up` does not.
+
+x-direct-env: &direct-env
+  SDLC_AEGIS_BASE_URL: ${SDLC_AEGIS_BASE_URL:-http://backend:8000}
+  SDLC_AEGIS_AUDIENCE: ${SDLC_CLIENT_ID:-aegis}
+
+services:
+  sdlc-migrate:
+    environment: *direct-env
+    networks: [default]
+  sdlc-register:
+    environment:
+      <<: *direct-env
+      SDLC_CLIENT_ID: ${SDLC_CLIENT_ID:-aegis}
+      SDLC_AEGIS_WEBHOOK_URL: ${SDLC_AEGIS_WEBHOOK_URL:-http://backend:8000/api/v1/sdlc/events}
+      SDLC_AEGIS_JWKS_URL: ${SDLC_AEGIS_JWKS_URL:-http://backend:8000/.well-known/jwks.json}
+    networks: [default]
+  sdlc-api:
+    environment: *direct-env
+    networks: [default]
+  sdlc-worker:
+    environment: *direct-env
+    networks: [default]
+  sdlc-beat:
+    environment: *direct-env
+    networks: [default]

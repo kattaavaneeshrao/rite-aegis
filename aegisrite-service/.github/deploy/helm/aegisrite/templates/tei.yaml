@@ -1,0 +1,94 @@
+{{- if .Values.tei.enabled }}
+# Embeddings on CPU through Text Embeddings Inference, at tei:80 (KB_EMBED_BASE_URL); the model is
+# KB_EMBED_MODEL. Batch tokens are capped at 2,048 as in docker/docker-compose.yml. Restarts only
+# when KB_EMBED_MODEL changes.
+{{ include "aegis.pvc" (dict "ctx" $ "name" "tei-cache" "component" "tei" "size" .Values.tei.storage) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tei
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "tei") | nindent 4 }}
+spec:
+  selector:
+    {{- include "aegis.selector" (dict "ctx" $ "name" "tei") | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tei
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "tei") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" $ "name" "tei") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aegis.labels" (dict "ctx" $ "name" "tei") | nindent 8 }}
+      annotations:
+        {{- include "aegis.checksum" (get (.Values.settings.config | default dict) "KB_EMBED_MODEL") | nindent 8 }}
+    spec:
+      {{- include "aegis.podCommon" . | nindent 6 }}
+      securityContext:
+        # Not root: the model cache volume is made writable for the group, and it listens on 8080
+        # (the Service still answers on 80), since a user that isn't root can't bind below 1024.
+        {{- include "aegis.podSecurityAs" (dict "uid" 1000 "gid" 1000) | nindent 8 }}
+      containers:
+        - name: tei
+          image: {{ .Values.images.tei }}
+          args:
+            - --port
+            - "8080"
+            - --model-id
+            - $(KB_EMBED_MODEL)
+            - --auto-truncate
+            - --max-client-batch-size
+            - "64"
+            - --max-batch-tokens
+            - "2048"
+          env:
+            # With the settings file, a changed KB_EMBED_MODEL needs `kubectl rollout restart
+            # deployment/tei`: the checksum above can't see inside the file (SETTINGS.md).
+            - name: KB_EMBED_MODEL
+              valueFrom:
+                {{ include "aegis.settingsKeyRef" . }}:
+                  name: aegis-config
+                  key: KB_EMBED_MODEL
+          ports:
+            - name: http
+              containerPort: 8080
+          # The first start downloads the model into the volume: failed checks don't count for
+          # tei.startupMinutes. Once it is cached, it starts in seconds.
+          startupProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 10
+            failureThreshold: {{ mul .Values.tei.startupMinutes 6 }}
+          readinessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 30
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.tei.resources | nindent 12 }}
+          securityContext:
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: cache
+              mountPath: /data
+      volumes:
+        - name: cache
+          persistentVolumeClaim:
+            claimName: tei-cache
+{{- end }}

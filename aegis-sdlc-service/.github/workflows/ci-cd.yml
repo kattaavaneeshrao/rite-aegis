@@ -1,0 +1,545 @@
+# SDLC-Service's pipeline, the same way as Aegis's and the SDLC public API's:
+#   pull request, nightly   ruff, mypy, tests, migrations, contract; the sandbox tests; every image built and scanned
+#   push to main            the same
+#   push to dev / SIT       the same, then the images go to GitHub's registry (GHCR) with the job's own token, and once
+#                           the server is set up: the sandbox under Docker on the server, then Helm to the namespace sdlc
+#   Run workflow            (Actions tab) on dev or SIT: the same as a push
+#
+# Jobs:
+#   changes        where this run publishes and deploys
+#   checks         ruff, mypy --strict, the test suite with coverage, migrations, the contract (PostgreSQL, Redis in containers)
+#   sandbox        the sandbox plane's tests against the real Docker daemon
+#   e2e-static     the e2e harness parses
+#   deploy-check   the Helm chart, the settings script and this workflow are valid
+#   image          each image built and scanned: service (the API, worker, beat, migrations and sandboxd), and the
+#                  sandbox's workspace, browser, egress and scanner images
+#   ci-ok          the single check to require before merging
+#   publish        on a dev or SIT push: ghcr.io/<owner>/<repo>:<component>-<sha> and :<component>-<env>
+#   deploy         on this repository's runner on the k3s server (label aegis-dev / aegis-sit), in the GitHub environment
+#                  dev or sit: the sandbox through the server's sdlc-sandbox-deploy, then helm upgrade --atomic signed in
+#                  with GitHub's own OIDC token, then a smoke test that rolls back on failure
+#
+# Nothing is stored: no registry login, no cluster login, no secret. Setup: .github/deploy/README.md.
+name: CI-CD
+
+on:
+  pull_request:
+  push:
+    branches: [main, dev, SIT, sit]
+  schedule:
+    - cron: "15 2 * * *" # 02:15 UTC: the scan sees newly published vulnerabilities
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A pull request's older run is cancelled by a newer one; every other run finishes, so a publish is never stopped
+# half-way. The nightly run has a queue of its own.
+concurrency:
+  group: ci-cd-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      publish_env: ${{ steps.target.outputs.publish_env }}
+      deploy_env: ${{ steps.target.outputs.deploy_env }}
+      apt_day: ${{ steps.target.outputs.apt_day }}
+    steps:
+      # A push (or manual run) on dev or SIT publishes its images. It deploys, to that branch's environment, only
+      # when the repository variable K8S_DEPLOY_ENABLED names the environment (e.g. "dev" or "dev sit") and the
+      # server is set up (K8S_API_CA, printed by aegisrite-service's make-deployer.sh). Otherwise it ends green.
+      - name: Where this run publishes and deploys
+        id: target
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          K8S_API_CA: ${{ vars.K8S_API_CA }}
+          ENABLED: ${{ vars.K8S_DEPLOY_ENABLED }}
+        run: |
+          case "$EVENT:$REF" in
+            push:refs/heads/dev | workflow_dispatch:refs/heads/dev) target=dev ;;
+            push:refs/heads/SIT | workflow_dispatch:refs/heads/SIT | push:refs/heads/sit | workflow_dispatch:refs/heads/sit) target=sit ;;
+            *) target= ;;
+          esac
+          publish=$target
+          echo "publish_env=$publish" >> "$GITHUB_OUTPUT"
+          if [ -n "$target" ]; then
+            if ! printf '%s\n' $ENABLED | tr ',' '\n' | grep -qx "$target"; then
+              echo "::notice title=Deploy to $target is off::Images published only. To deploy $target too, add $target to the repository variable K8S_DEPLOY_ENABLED (now: ${ENABLED:-not set}; e.g. \"dev\" or \"dev sit\")."
+              target=
+            elif [ -z "$K8S_API_CA" ]; then
+              echo "::notice title=Deploy to $target skipped::The server isn't set up yet (repository variable K8S_API_CA missing). The images are published; deploying starts by itself once it's set (.github/deploy/README.md)."
+              target=
+            fi
+          fi
+          echo "deploy_env=$target" >> "$GITHUB_OUTPUT"
+          echo "apt_day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+          echo "event=$EVENT ref=$REF publishes for: ${publish:-nothing}, deploys to: ${target:-nowhere}"
+
+  checks:
+    name: ruff, mypy, tests, migrations, contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # ruff check + format check, mypy --strict, then the whole default pytest suite with coverage
+      # (fail_under in pyproject.toml). That suite includes the Alembic upgrade/downgrade/upgrade
+      # tests (tests/integration/test_migrations*.py) and the OpenAPI contract check
+      # (tests/unit/test_contract.py), against PostgreSQL and Redis from the compose file.
+      - name: Lint, type-check and test (PostgreSQL and Redis in containers)
+        run: docker compose -p sdlc-ci -f docker-compose.test.yml run --rm test
+      - name: Clean up
+        if: always()
+        run: docker compose -p sdlc-ci -f docker-compose.test.yml down -v
+
+  sandbox:
+    name: sandbox tests (docker marker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # builds the workspace and egress images, starts sandboxd and the proxies, then runs the
+      # tests deselected by default (-m 'not docker') against the real Docker daemon
+      - name: Sandbox plane tests
+        run: |
+          # the runner's Docker socket belongs to the docker group, not root: give sandboxd that group
+          DOCKER_GID="$(stat -c %g /var/run/docker.sock)"
+          export DOCKER_GID
+          docker compose -p sdlc-sandbox-ci -f docker-compose.sandbox-test.yml run --rm sandbox-test
+      - name: Logs on failure
+        if: failure()
+        run: |
+          docker compose -p sdlc-sandbox-ci -f docker-compose.sandbox-test.yml logs --no-color --tail=200 sandboxd
+          docker compose -p sdlc-sandbox-ci -f docker-compose.sandbox-test.yml logs --no-color --tail=100
+      - name: Clean up
+        if: always()
+        run: docker compose -p sdlc-sandbox-ci -f docker-compose.sandbox-test.yml down -v
+
+  e2e-static:
+    name: e2e harness static checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # the e2e harness needs a local LLM and does not run in CI; only check that it parses
+      - name: Shell syntax
+        run: for f in e2e/*.sh; do bash -n "$f"; done
+      - name: Compose files are valid
+        run: |
+          # (the aegis overlay needs generated env files, so only the base file is checked)
+          docker compose -f e2e/docker-compose.yml config -q
+          docker compose -f docker-compose.test.yml config -q
+          docker compose -f docker-compose.sandbox-test.yml config -q
+
+  vault-start:
+    name: vault-start (the image's start command)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: vault-start
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: pytest -q
+      - run: ruff check .
+      - run: mypy
+
+  deploy-check:
+    name: deploy check (chart, settings, sandbox, workflow)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CHART: .github/deploy/helm/sdlc-service
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.16.4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+      - name: The deploy's settings lists cover every setting of the service
+        run: uv run --frozen --no-dev --python 3.12 python .github/deploy/scripts/sdlc_settings.py fields-match
+      - name: Chart lints and renders valid objects for dev and sit
+        run: |
+          python3 .github/deploy/scripts/sdlc_settings.py render --sample --out "$RUNNER_TEMP/settings.json"
+          for env in dev sit; do
+            args=(-f "$CHART/values.yaml" -f "$CHART/values-$env.yaml" -f "$RUNNER_TEMP/settings.json"
+                  --set-string image.repository=ghcr.io/ci/sdlc-service --set-string image.tag=ci)
+            helm lint --strict "$CHART" "${args[@]}"
+            helm template sdlc "$CHART" --namespace sdlc "${args[@]}" > "$RUNNER_TEMP/$env.yaml"
+            docker run --rm -v "$RUNNER_TEMP:/w:ro" ghcr.io/yannh/kubeconform:v0.6.7 \
+              -strict -summary -kubernetes-version 1.31.0 "/w/$env.yaml"
+          done
+      - name: The chart refuses a release without settings
+        run: |
+          if helm template sdlc "$CHART" -f "$CHART/values.yaml" -f "$CHART/values-dev.yaml" \
+               --set-string image.repository=x --set-string image.tag=ci > /dev/null 2>&1; then
+            echo "::error::the chart rendered with no settings"; exit 1
+          fi
+      - name: The sandbox's compose file and deploy script
+        run: |
+          bash -n .github/deploy/sandbox/sdlc-sandbox-deploy
+          python3 -c "import json; json.load(open('.github/deploy/sandbox/run-images.json'))"
+          cp .github/deploy/sandbox/sandbox.env.example "$RUNNER_TEMP/sandbox.env"
+          printf 'TAG=%040d\nDOCKER_GID=999\nSDLC_SANDBOX_IMAGES={}\n' 0 > "$RUNNER_TEMP/deploy.env"
+          docker compose -f .github/deploy/sandbox/compose.yml --env-file "$RUNNER_TEMP/sandbox.env" \
+            --env-file "$RUNNER_TEMP/deploy.env" config -q
+          # the script refuses anything but a commit
+          if sudo bash .github/deploy/sandbox/sdlc-sandbox-deploy 'main; id' < /dev/null 2> /dev/null; then
+            echo "::error::sdlc-sandbox-deploy accepted something other than a commit"; exit 1
+          fi
+      - name: Workflow syntax (actionlint)
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color -shellcheck=
+
+  # The service image fails the run on a HIGH or CRITICAL vulnerability with a fix, as Aegis's do. The sandbox's run
+  # images (workspace, browser, egress) are scanned and reported only, for now: they hold the code under change, not
+  # the service, and their bases are pinned by digest; turn `enforce` on for each once its report is clean.
+  image:
+    name: image ${{ matrix.component }} (build, scan)
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: ${{ matrix.component == 'scanner' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { component: service, context: ".", target: runtime, enforce: true }
+          - { component: workspace, context: images/workspace, target: "", enforce: false }
+          - { component: browser, context: images/browser, target: "", enforce: false }
+          - { component: egress, context: images/egress, target: "", enforce: false }
+          - { component: scanner, context: images/scanner, target: "", enforce: false }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ matrix.context }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          load: true
+          tags: sdlc-${{ matrix.component }}:ci
+          build-args: APT_REFRESH=${{ needs.changes.outputs.apt_day }}
+          cache-from: type=gha,scope=image-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.component }}
+      - name: Smoke test the service image
+        if: matrix.component == 'service'
+        run: docker run --rm --entrypoint python sdlc-service:ci -c "import aegis_sdlc"
+      - name: Vulnerability scan (${{ matrix.enforce && 'fails on' || 'reports' }} HIGH or CRITICAL with a fix available)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0, pinned to the commit
+        with:
+          image-ref: sdlc-${{ matrix.component }}:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          # The OCI SDK's own source (vault-start's dependency): its secret scan reads an API path in
+          # oci/dbmulticloud/db_multicloud_aws_provider_client.py as an AWS key. Its version is still checked for
+          # vulnerabilities (oci-*.dist-info is outside this folder). For the scanner image, omit the
+          # embedded Trivy data files. Both images still have their installed software scanned.
+          skip-dirs: ${{ matrix.component == 'scanner' && '/opt/scanner/trivy' || '/opt/venv/lib/python3.12/site-packages/oci' }}
+          exit-code: ${{ matrix.enforce && '1' || '0' }}
+
+  ci-ok:
+    name: ci-ok
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [changes, checks, sandbox, e2e-static, vault-start, deploy-check, image]
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          for name, job in needs.items():
+              print(f"{name:16} {job['result']}")
+          bad = [f"{name} ({job['result']})" for name, job in needs.items() if job["result"] != "success"]
+          if bad:
+              print("Not green: " + ", ".join(bad), file=sys.stderr)
+              sys.exit(1)
+          PY
+
+  # To GitHub's own registry (GHCR), with this job's GITHUB_TOKEN: no registry account or token is stored anywhere.
+  # One private package (the repository name), linked to this repository; each image is a tag prefix.
+  publish:
+    name: publish ${{ matrix.component }} to GHCR
+    needs: [changes, ci-ok]
+    if: >-
+      !cancelled() && needs.changes.outputs.publish_env != '' && needs.ci-ok.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: ${{ matrix.component == 'scanner' }}
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io/<owner>/<repo>, and prune its old versions
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { component: service, context: ".", target: runtime }
+          - { component: workspace, context: images/workspace, target: "" }
+          - { component: browser, context: images/browser, target: "" }
+          - { component: egress, context: images/egress, target: "" }
+          - { component: scanner, context: images/scanner, target: "" }
+    env:
+      PUBLISH_ENV: ${{ needs.changes.outputs.publish_env }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # GHCR names are lower case: the package is the repository name in lower case (aegis-sdlc-service)
+      - name: Image name
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          repo="${GITHUB_REPOSITORY#*/}"
+          echo "PACKAGE=${repo,,}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Rebuilt from the build cache the image job just filled (same day), so the layers are the ones it scanned.
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ matrix.context }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          build-args: APT_REFRESH=${{ needs.changes.outputs.apt_day }}
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ matrix.component }}-${{ github.sha }}
+            ${{ env.IMAGE }}:${{ matrix.component }}-${{ env.PUBLISH_ENV }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=image-${{ matrix.component }}
+      # GitHub's package storage is limited: keep the newest versions (about 100 per image), remove older ones. A
+      # container that restarts uses the copy on the server.
+      - name: Remove old image versions
+        uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5
+        with:
+          package-name: ${{ env.PACKAGE }}
+          package-type: container
+          min-versions-to-keep: 500
+      - name: Summary
+        run: echo "Pushed \`$IMAGE:${{ matrix.component }}-$GITHUB_SHA\` and \`:${{ matrix.component }}-$PUBLISH_ENV\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---- deploy (dev or sit): the sandbox under Docker on the server, then Helm to the namespace sdlc ----
+  deploy:
+    name: deploy ${{ needs.changes.outputs.deploy_env }}
+    needs: [changes, publish]
+    if: >-
+      !cancelled() && needs.changes.outputs.deploy_env != '' && needs.publish.result == 'success'
+    # This repository's runner on that environment's server, registered by infra with the label aegis-<env>
+    # (aegisrite-service: .github/deploy/SERVER-SETUP.md). It holds no cluster login and isn't in the docker group:
+    # the cluster login is GitHub's short-lived OIDC token for this job, and the sandbox is started only through the
+    # server's root-owned sdlc-sandbox-deploy, which takes nothing from here but the commit.
+    runs-on: [self-hosted, "aegis-${{ needs.changes.outputs.deploy_env }}"]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # the OIDC token the job signs in to k3s with; nothing is stored
+      packages: read # this job's GITHUB_TOKEN is the registry login for this deploy (cluster and sandbox)
+    environment:
+      name: ${{ needs.changes.outputs.deploy_env }} # its variables are the settings
+    concurrency:
+      group: deploy-sdlc-${{ needs.changes.outputs.deploy_env }}
+      cancel-in-progress: false # deploys queue; one never stops half-way for another
+    env:
+      DEPLOY_ENV: ${{ needs.changes.outputs.deploy_env }}
+      # dev is the namespace sdlc, shared with the SDLC public API; sit's is still to be decided
+      NAMESPACE: ${{ vars.K8S_NAMESPACE || (needs.changes.outputs.deploy_env == 'dev' && 'sdlc' || format('sdlc-{0}', needs.changes.outputs.deploy_env)) }}
+      RELEASE: sdlc
+      CHART: .github/deploy/helm/sdlc-service
+      IMAGE_TAG: ${{ github.sha }}
+      HELM_TIMEOUT: ${{ vars.HELM_TIMEOUT || '15m' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # This environment's own settings are in (its variables are only visible here): until then it ends green with a
+      # notice naming what's missing. Everything below runs only if so.
+      - name: Is this environment set up?
+        id: ready
+        env:
+          VARS_JSON: ${{ toJSON(vars) }}
+        run: |
+          missing=$(python3 .github/deploy/scripts/sdlc_settings.py missing)
+          if [ -n "$missing" ]; then
+            echo "::notice title=$DEPLOY_ENV isn't set up yet::Variables of the GitHub environment $DEPLOY_ENV missing: $(echo $missing) (.github/deploy/README.md). Nothing was deployed; the next push deploys once they're set."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: helm and kubectl (fresh, checksum verified)
+        if: steps.ready.outputs.ready == 'true'
+        env:
+          HELM_VERSION: v3.16.4
+          KUBECTL_VERSION: v1.31.4
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/deploy-bin"; rm -rf "$bin"; mkdir -p "$bin"; cd "$bin"
+          curl -fsSLo helm.tgz "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
+          echo "$(curl -fsSL "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz.sha256sum" | cut -d' ' -f1)  helm.tgz" | sha256sum -c -
+          tar -xzf helm.tgz --strip-components=1 linux-amd64/helm
+          curl -fsSLo kubectl "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl"
+          echo "$(curl -fsSL "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl.sha256")  kubectl" | sha256sum -c -
+          chmod 755 helm kubectl; rm -f helm.tgz
+          echo "$bin" >> "$GITHUB_PATH"
+          ./helm version --short; ./kubectl version --client=true | head -1
+
+      - name: Cluster access (GitHub OIDC, this environment's namespace only)
+        if: steps.ready.outputs.ready == 'true'
+        env:
+          K8S_API_SERVER: ${{ vars.K8S_API_SERVER || 'https://127.0.0.1:6443' }}
+          K8S_API_CA: ${{ vars.K8S_API_CA }}
+        run: |
+          command -v python3 > /dev/null || { echo "::error::python3 is not installed on this runner"; exit 1; }
+          if [ -z "$K8S_API_CA" ]; then
+            echo "::error::Missing repository variable K8S_API_CA: the line aegisrite-service's make-deployer.sh prints"
+            exit 1
+          fi
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$KUBECONFIG" >> "$GITHUB_ENV"
+          plugin="$GITHUB_WORKSPACE/.github/deploy/scripts/github-oidc-token.py"
+          ( umask 077; cat > "$KUBECONFIG" <<KC
+          apiVersion: v1
+          kind: Config
+          clusters:
+            - name: k3s
+              cluster:
+                server: $K8S_API_SERVER
+                certificate-authority-data: $K8S_API_CA
+          users:
+            - name: github-actions
+              user:
+                exec:
+                  apiVersion: client.authentication.k8s.io/v1
+                  command: python3
+                  args: ["$plugin"]
+                  interactiveMode: Never
+          contexts:
+            - name: deploy
+              context: { cluster: k3s, user: github-actions, namespace: $NAMESPACE }
+          current-context: deploy
+          KC
+          )
+          if [ "$(kubectl auth can-i create deployments -n "$NAMESPACE")" != yes ]; then
+            echo "::error::This job can't manage namespace $NAMESPACE. Is this repository in the server's authentication-config.yaml, and has make-deployer.sh been run for $NAMESPACE $DEPLOY_ENV with REPO=$GITHUB_REPOSITORY? (aegisrite-service: .github/deploy/SERVER-SETUP.md)"
+            kubectl auth whoami 2>&1 | sed 's/^/  /' || true
+            exit 1
+          fi
+          if [ "$(kubectl auth can-i create namespaces || true)" = yes ]; then
+            echo "::warning::This job's sign-in has cluster-wide rights; it should be bound to $NAMESPACE only (make-deployer.sh)."
+          fi
+          echo "Deploying $DEPLOY_ENV to namespace $NAMESPACE as $(kubectl auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null || echo 'the GitHub environment')"
+
+      # The sandbox first, so the new API finds a sandboxd of its own version. The server's root-owned script pulls this
+      # commit's images with this job's token (given on stdin, kept in a temporary Docker config it removes), starts
+      # them with its own compose file and settings, and goes back to the previous commit if they don't become healthy.
+      - name: Sandbox (Docker on the server)
+        if: steps.ready.outputs.ready == 'true'
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! sudo -n -l /usr/local/sbin/sdlc-sandbox-deploy > /dev/null 2>&1; then
+            echo "::error::The server's sandbox isn't set up: /usr/local/sbin/sdlc-sandbox-deploy and its sudoers rule (aegisrite-service: .github/deploy/SERVER-SETUP.md, the SDLC sandbox step)."
+            exit 1
+          fi
+          printf '%s\n%s\n' "$GITHUB_ACTOR" "$REGISTRY_TOKEN" | sudo -n /usr/local/sbin/sdlc-sandbox-deploy "$IMAGE_TAG"
+
+      - name: Registry login for this deploy
+        if: steps.ready.outputs.ready == 'true'
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # server-side apply: no last-applied annotation holding a copy of the Secret
+          python3 - <<'PY' | kubectl -n "$NAMESPACE" apply --server-side --force-conflicts --field-manager=sdlc-deploy -f - > /dev/null
+          import base64, json, os
+          auth = base64.b64encode(f"{os.environ['GITHUB_ACTOR']}:{os.environ['REGISTRY_TOKEN']}".encode()).decode()
+          config = {"auths": {"ghcr.io": {"auth": auth}}}
+          print(json.dumps({
+              "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/dockerconfigjson",
+              "metadata": {"name": "registry-pull-sdlc", "labels": {"app.kubernetes.io/part-of": "sdlc"}},
+              "data": {".dockerconfigjson": base64.b64encode(json.dumps(config).encode()).decode()},
+          }))
+          PY
+          echo "registry-pull-sdlc updated for this deploy (ghcr.io, valid while this job runs)"
+
+      # The settings (this environment's SDLC_* variables) go into the release with the pods, so --atomic rolls both
+      # back together. No secret passes through here: the pods read them from OCI Vault when they start, and the
+      # pre-upgrade migrations Job reads every one first.
+      - name: Helm upgrade
+        if: steps.ready.outputs.ready == 'true'
+        env:
+          VARS_JSON: ${{ toJSON(vars) }}
+          STORAGE_CLASS: ${{ vars.K8S_STORAGE_CLASS }}
+        run: |
+          settings="$RUNNER_TEMP/settings.json"
+          trap 'rm -f "$settings"' EXIT
+          python3 .github/deploy/scripts/sdlc_settings.py render --out "$settings"
+          args=(upgrade --install "$RELEASE" "$CHART" --namespace "$NAMESPACE"
+                -f "$CHART/values.yaml" -f "$CHART/values-$DEPLOY_ENV.yaml" -f "$settings"
+                --set-string "image.repository=ghcr.io/${GITHUB_REPOSITORY,,}"
+                --set-string "image.tag=$IMAGE_TAG"
+                --atomic --timeout "$HELM_TIMEOUT" --history-max 10)
+          if [ -n "$STORAGE_CLASS" ]; then args+=(--set-string "storageClass=$STORAGE_CLASS"); fi
+          helm "${args[@]}"
+
+      # The API is ready (its database answers) and reaches sandboxd. A failure rolls back to the previous release.
+      - name: Smoke test
+        if: steps.ready.outputs.ready == 'true'
+        run: |
+          kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/instance="$RELEASE" -o wide
+          sandbox=$(helm -n "$NAMESPACE" get values "$RELEASE" --all -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["sandbox"]["url"])')
+          check() {
+            kubectl -n "$NAMESPACE" exec deploy/sdlc-api -c api -- python -c \
+              "import urllib.request; print(urllib.request.urlopen('$1', timeout=5).status)" > /dev/null
+            echo "ok  $1"
+          }
+          if check http://127.0.0.1:8000/readyz && check "$sandbox/healthz"; then
+            exit 0
+          fi
+          echo "::error::Smoke test failed"
+          if [ "$(helm -n "$NAMESPACE" history "$RELEASE" -o json | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" -gt 1 ]; then
+            echo "Rolling back to the previous release"
+            helm -n "$NAMESPACE" rollback "$RELEASE" 0 --wait --timeout "$HELM_TIMEOUT"
+          fi
+          exit 1
+
+      - name: What went wrong
+        if: failure()
+        run: |
+          [ -s "${KUBECONFIG:-}" ] || exit 0
+          kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/instance="$RELEASE" -o wide || true
+          kubectl -n "$NAMESPACE" get events --sort-by=.lastTimestamp | tail -30 || true
+          for pod in $(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/instance="$RELEASE" -o name); do
+            echo "::group::$pod"
+            kubectl -n "$NAMESPACE" describe "$pod" | tail -30
+            kubectl -n "$NAMESPACE" logs "$pod" --all-containers --tail=80 || true
+            echo "::endgroup::"
+          done
+          helm -n "$NAMESPACE" history "$RELEASE" || true
+
+      - name: Summary
+        if: success() && steps.ready.outputs.ready == 'true'
+        run: |
+          {
+            echo "### SDLC-Service deployed to $DEPLOY_ENV"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Namespace | \`$NAMESPACE\` |"
+            echo "| Images | \`ghcr.io/${GITHUB_REPOSITORY,,}:<component>-$IMAGE_TAG\` |"
+            echo "| In the cluster | \`http://sdlc-api.$NAMESPACE.svc.cluster.local:8000\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The runner keeps no cluster login between jobs.
+      - name: Remove the kubeconfig
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kubeconfig"

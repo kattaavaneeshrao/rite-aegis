@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "auto",
+    "implemented": true
+  },
+  "component": "Ops dashboard",
+  "description": "REQUEST_TYPE was written as \"InitialLoad\". RiteSync only recognises the spelling \"IntialLoad\", so the table would never be picked up.",
+  "item_id": "F11",
+  "kind": "fault",
+  "severity": "low",
+  "source": "Code",
+  "tier": "auto",
+  "title": "REQUEST_TYPE written as \"InitialLoad\"",
+  "usual_fix": "Rewrite it to \"IntialLoad\"."
+}

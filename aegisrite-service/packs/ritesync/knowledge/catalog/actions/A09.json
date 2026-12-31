@@ -1,0 +1,10 @@
+{
+  "attributes": {
+    "implemented": true,
+    "protective": false
+  },
+  "item_id": "A09",
+  "kind": "action",
+  "tier": "approve",
+  "title": "Purge staging"
+}

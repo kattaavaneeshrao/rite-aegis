@@ -1,0 +1,10 @@
+# Hosts the workspace container may reach through its proxy (CONNECT :443 only).
+github.com
+api.github.com
+codeload.github.com
+objects.githubusercontent.com
+# GitLab: gitlab.com, or the host of a self-managed GitLab; also list it in SDLC_SANDBOX_GIT_HOSTS of sandboxd
+gitlab.com
+# Bitbucket Cloud and Azure DevOps: also list them in SDLC_SANDBOX_GIT_HOSTS of sandboxd
+bitbucket.org
+dev.azure.com

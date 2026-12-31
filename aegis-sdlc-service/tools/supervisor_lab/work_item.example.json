@@ -1,0 +1,11 @@
+{
+  "incident_id": "INC-1042",
+  "diagnosis_id": "DIA-77",
+  "plan_id": "PLAN-31",
+  "approval_id": "APR-9",
+  "approver": "alex@example.com",
+  "requester": "sam@example.com",
+  "repository": {"host": "github", "owner": "acme", "name": "shop-totals"},
+  "base_branch": "main",
+  "acceptance_check": "POST /orders with a discount code returns 201 and the order total includes the discount."
+}

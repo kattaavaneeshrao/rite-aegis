@@ -1,0 +1,19 @@
+# Tests and tool caches (patterns start at this folder: **/ reaches vault-start/ too)
+tests/
+vault-start/tests/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+.venv/
+venv/
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/
+build/
+dist/
+
+# Local configuration and key material: never baked into the image
+**/.env
+**/.env.*
+keys/
+**/*.pem

@@ -1,0 +1,236 @@
+# Overlay for the `real-aegis` run (e2e/run.sh --real-aegis): the REAL Aegis backend (repo aegisrite-service, branch
+# feature/sdlc-v5) instead of fake-aegis, in the same compose project `sdlc-e2e`. It has its own PostgreSQL, Redis,
+# Temporal (auto-setup) and OPA. No container_name is set, so nothing here can clash with a local `aegis-*` stack.
+# Not started: Kafka (EVENT_CONSUMER_ENABLED=false), the knowledge base (kb-api, qdrant, tei), the signals service, the console.
+x-aegis-env: &aegis-env
+  env_file: [.env.aegis]
+  extra_hosts: ["host.docker.internal:host-gateway"]
+  volumes:
+    - aegis-secrets:/run/secrets/aegis:ro
+
+services:
+  aegis-database:
+    profiles: ["real-aegis"]
+    image: pgvector/pgvector:0.8.0-pg16
+    environment:
+      POSTGRES_USER: aegis
+      POSTGRES_PASSWORD: ${AEGIS_PG_PASSWORD}
+      POSTGRES_DB: aegis
+    volumes: [aegis-pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U aegis -d aegis"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  aegis-redis:
+    profiles: ["real-aegis"]
+    image: redis:7.2.6-alpine
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --maxmemory 128mb --maxmemory-policy noeviction"]
+    environment:
+      REDIS_PASSWORD: ${AEGIS_REDIS_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  aegis-core:
+    profiles: ["real-aegis"]
+    image: temporalio/auto-setup:1.29.7
+    depends_on:
+      aegis-database: {condition: service_healthy}
+    environment:
+      DB: postgres12
+      DB_PORT: "5432"
+      POSTGRES_SEEDS: aegis-database
+      POSTGRES_USER: aegis
+      POSTGRES_PWD: ${AEGIS_PG_PASSWORD}
+      DBNAME: temporal
+      VISIBILITY_DBNAME: temporal_visibility
+      DEFAULT_NAMESPACE: default
+      DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
+      TEMPORAL_ADDRESS: aegis-core:7233
+      TEMPORAL_CLI_ADDRESS: aegis-core:7233
+    volumes:
+      - ./aegis-core-config:/etc/temporal/config/dynamicconfig:ro
+    healthcheck:
+      test: ["CMD-SHELL", "temporal operator namespace describe --namespace default --address aegis-core:7233 > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 40
+      start_period: 20s
+
+  aegis-opa:
+    profiles: ["real-aegis"]
+    image: openpolicyagent/opa:1.0.0-debug
+    command: ["run", "--server", "--addr=:8181", "--log-level=error", "/policies/aegis"]
+    volumes:
+      - ../../aegisrite-service-v5a/policies:/policies:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8181/health || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  aegis-keygen:
+    profiles: ["real-aegis"]
+    build:
+      context: ../../aegisrite-service-v5a
+      dockerfile: backend/Dockerfile
+    image: sdlc-e2e-aegis-backend:e2e
+    restart: "no"
+    user: root
+    env_file: [.env.aegis]
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        [ -s /out/action-signing.pem ] || python -m app.cli generate-signing-key --out /out/action-signing.pem
+        [ -s /out/integrations.key ] || python -m app.integrations.secrets new-key > /out/integrations.key
+        chown 10001 /out/action-signing.pem /out/integrations.key
+        chmod 600 /out/action-signing.pem /out/integrations.key
+    healthcheck: {disable: true}
+    volumes:
+      - aegis-secrets:/out
+
+  aegis-backend:
+    profiles: ["real-aegis"]
+    <<: *aegis-env
+    image: sdlc-e2e-aegis-backend:e2e
+    depends_on:
+      aegis-database: {condition: service_healthy}
+      aegis-redis: {condition: service_healthy}
+      aegis-core: {condition: service_healthy}
+      aegis-opa: {condition: service_healthy}
+      aegis-keygen: {condition: service_completed_successfully}
+    ports: ["127.0.0.1:${PORT_AEGIS_REAL}:8000"]
+    networks: [default, llm]
+
+  aegis-worker:
+    profiles: ["real-aegis"]
+    <<: *aegis-env
+    image: sdlc-e2e-aegis-backend:e2e
+    command: ["python", "-m", "app.worker"]
+    # the worker restarts itself within half a minute of a product registration, to poll that product's queues
+    restart: unless-stopped
+    depends_on:
+      aegis-backend: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os, urllib.request as u; u.urlopen('http://localhost:%s/' % os.environ['WORKER_METRICS_PORT'], timeout=3)\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    networks: [default, llm]
+
+  aegis-celery-worker:
+    profiles: ["real-aegis"]
+    <<: *aegis-env
+    image: sdlc-e2e-aegis-backend:e2e
+    command: ["celery", "-A", "app.celery_app", "worker", "--loglevel=INFO", "--concurrency=1"]
+    depends_on:
+      aegis-backend: {condition: service_healthy}
+    healthcheck: {disable: true}
+
+  aegis-celery-beat:
+    profiles: ["real-aegis"]
+    <<: *aegis-env
+    image: sdlc-e2e-aegis-backend:e2e
+    command: ["celery", "-A", "app.celery_app", "beat", "--loglevel=INFO", "--schedule", "/tmp/celerybeat-schedule"]
+    depends_on:
+      aegis-backend: {condition: service_healthy}
+    healthcheck: {disable: true}
+
+  # --- the knowledge base (the real kb service of the Aegis repo). Only the embedder is a stand-in: AEGIS_KB_EMBED_BACKEND=fake
+  # (kb's own dev-only provider), so no 2 GB model is downloaded. Retrieval quality is therefore NOT representative.
+  aegis-qdrant:
+    profiles: ["real-aegis-kb"]
+    image: qdrant/qdrant:v1.19.1
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  aegis-kb-db-init:
+    profiles: ["real-aegis-kb"]
+    image: pgvector/pgvector:0.8.0-pg16
+    restart: "no"
+    depends_on:
+      aegis-database: {condition: service_healthy}
+    environment:
+      PGHOST: aegis-database
+      PGPORT: "5432"
+      PGUSER: aegis
+      PGPASSWORD: ${AEGIS_PG_PASSWORD}
+      PGDATABASE: aegis
+      KB_DB_NAME: aegis_kb
+      KB_DB_PASSWORD: kb-e2e-pass
+    volumes:
+      - ../../aegisrite-service-v5a/docker/kb/init-shared-database.sh:/init-shared-database.sh:ro
+    entrypoint: ["sh", "/init-shared-database.sh"]
+
+  aegis-kb-migrate:
+    profiles: ["real-aegis-kb"]
+    build:
+      context: ../../aegisrite-service-v5a/services/kb
+      additional_contexts:
+        redaction: ../../aegisrite-service-v5a/sdk/redaction
+    image: sdlc-e2e-aegis-kb:e2e
+    restart: "no"
+    command: ["migrate"]
+    healthcheck: {disable: true}
+    environment: &kb-env
+      AEGIS_KB_ENV: local
+      AEGIS_KB_LOG_LEVEL: INFO
+      AEGIS_KB_DATABASE_URL: postgresql+asyncpg://aegis_kb:kb-e2e-pass@aegis-database:5432/aegis_kb
+      AEGIS_KB_MIGRATION_DATABASE_URL: postgresql+asyncpg://aegis:${AEGIS_PG_PASSWORD}@aegis-database:5432/aegis_kb
+      AEGIS_KB_QDRANT_URL: http://aegis-qdrant:6333
+      AEGIS_KB_EMBED_BACKEND: fake
+      AEGIS_KB_EMBED_DIM: "64"
+      AEGIS_KB_RERANK_ENABLED: "false"
+      AEGIS_KB_RERANK_BACKEND: none
+      AEGIS_KB_MIN_DENSE_SCORE: "0.0"
+      AEGIS_KB_JWT_SECRET: e2e-kb-jwt-secret-0123456789-0123456789
+      AEGIS_KB_JWT_ISSUER: aegis-api
+      AEGIS_KB_JWT_AUDIENCE: aegis-kb
+      AEGIS_KB_FS_ALLOWED_ROOTS: '[]'
+      AEGIS_KB_PLUGINS: ""
+      AEGIS_KB_VECTOR_BACKEND: qdrant
+      AEGIS_KB_OBJECT_BACKEND: local
+    depends_on:
+      aegis-kb-db-init: {condition: service_completed_successfully}
+
+  aegis-kb-api:
+    profiles: ["real-aegis-kb"]
+    image: sdlc-e2e-aegis-kb:e2e
+    command: ["serve", "--port", "8000"]
+    environment: *kb-env
+    volumes: [aegis-kb-objects:/data/objects]
+    depends_on:
+      aegis-kb-migrate: {condition: service_completed_successfully}
+      aegis-qdrant: {condition: service_healthy}
+
+  aegis-kb-worker:
+    profiles: ["real-aegis-kb"]
+    image: sdlc-e2e-aegis-kb:e2e
+    command: ["worker"]
+    healthcheck: {disable: true}
+    environment: *kb-env
+    volumes: [aegis-kb-objects:/data/objects]
+    depends_on:
+      aegis-kb-migrate: {condition: service_completed_successfully}
+      aegis-qdrant: {condition: service_healthy}
+
+  # the gateway's Aegis side points at the real backend (the same keys of the base file, overridden)
+  public-api:
+    environment:
+      PUBLIC_API_AEGIS_BASE_URL: http://aegis-backend:8000
+      PUBLIC_API_AEGIS_JWKS_URL: http://aegis-backend:8000/.well-known/jwks.json
+      PUBLIC_API_AEGIS_EVENTS_URL: http://aegis-backend:8000/api/v1/sdlc/events
+
+volumes:
+  aegis-pgdata:
+  aegis-secrets:
+  aegis-kb-objects:

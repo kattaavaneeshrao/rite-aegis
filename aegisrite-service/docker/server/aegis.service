@@ -1,0 +1,26 @@
+# ~/.config/systemd/user/aegis.service of applmgr (docker/SERVER-DEPLOY.md). aegis-deploy.sh installs it from the
+# release it deploys; don't edit the installed copy.
+[Unit]
+Description=Aegis: aegisrite-service and its console, Docker Compose on rootless Podman
+Wants=network-online.target podman.socket
+After=network-online.target podman.socket
+
+[Service]
+EnvironmentFile=/u01/apps/aegis/config/aegis.env
+# Docker Compose talks to applmgr's own Podman.
+Environment=DOCKER_HOST=unix://%t/podman/podman.sock
+# /run/user/<uid>/aegis: memory only, applmgr only, removed when the service stops. compose.env and the key files.
+RuntimeDirectory=aegis
+RuntimeDirectoryMode=0700
+ExecStart=/u01/apps/aegis/bin/aegis-start.sh
+# Remove the stopped containers: Podman keeps a container's settings, passwords included, until it is removed.
+ExecStopPost=-/bin/sh -c '/usr/bin/podman ps -aq --filter label=com.docker.compose.project=aegis | xargs -r /usr/bin/podman rm -f'
+StandardOutput=append:/u01/logs/aegis/aegis.stdout.log
+StandardError=inherit
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=78
+TimeoutStopSec=300
+
+[Install]
+WantedBy=default.target

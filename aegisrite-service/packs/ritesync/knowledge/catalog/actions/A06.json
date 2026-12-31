@@ -1,0 +1,13 @@
+{
+  "attributes": {
+    "implemented": true,
+    "preview": "Set {table}'s ORDER_BY to its ROW_ID or primary key",
+    "protective": false
+  },
+  "description": "Sets the table's ORDER_BY to its ROW_ID or primary key, so inserts into the target are ordered (runbook R5).",
+  "item_id": "A06",
+  "kind": "action",
+  "notes": "Precondition: The table has a ROW_ID or primary key. Verification: ORDER_BY names the key. Rollback: Restore the previous ORDER_BY. Affects: RiteSync control table (RITE_MASTER_SYNC).",
+  "tier": "approve",
+  "title": "Set ORDER_BY"
+}

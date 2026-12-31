@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "investigate",
+    "implemented": true
+  },
+  "component": "Loader",
+  "description": "The loader failed with an error that matches no known rule.",
+  "item_id": "F22",
+  "kind": "fault",
+  "severity": "high",
+  "source": "Code",
+  "tier": "investigate",
+  "title": "LOADERERROR with an unknown cause",
+  "usual_fix": "The AI diagnoses it from the logs; a person decides. The failed window can be re-synced once fixed."
+}

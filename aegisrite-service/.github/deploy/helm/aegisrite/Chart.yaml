@@ -1,0 +1,9 @@
+apiVersion: v2
+name: aegisrite
+description: >-
+  Aegis (aegisrite-service) on Kubernetes: the backend and its workers, the knowledge base, and the
+  supporting services (Redis, Kafka, Core/Temporal, OPA, Qdrant, TEI). PostgreSQL is external.
+type: application
+version: 0.1.0
+# The pipeline deploys the image of the commit it runs for (image.tag); this is only a label.
+appVersion: "0.1.0"

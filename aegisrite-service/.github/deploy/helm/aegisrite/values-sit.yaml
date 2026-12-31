@@ -1,0 +1,7 @@
+# sit: deployed on every push to the sit branch, into the namespace aegis-sit
+# (or the GitHub variable K8S_NAMESPACE of the sit environment).
+environment: sit
+
+# The host's nginx sends the sit site to 127.0.0.1:30081.
+backend:
+  nodePort: 30081

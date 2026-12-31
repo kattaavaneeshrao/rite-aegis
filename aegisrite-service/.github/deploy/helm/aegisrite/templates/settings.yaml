@@ -1,0 +1,68 @@
+{{- /*
+  The settings (values `settings`, written by .github/deploy/scripts/aegis_env.py render), from one of
+  two places (aegis.fileSettings in _helpers.tpl; .github/deploy/SETTINGS.md):
+  - GitHub's variables: the ConfigMaps aegis-config, aegis-kb-env and aegis-core-env below;
+  - the encrypted settings file on the server: the values hold only its ciphertext, and the hook
+    settings-apply.yaml writes Secrets of those three names from it before every install, upgrade
+    and rollback. None of the three is made here then.
+  Either way part of the release: when Helm rolls a deploy back, the settings go back with the pods.
+*/ -}}
+{{- $s := .Values.settings }}
+{{- if include "aegis.fileSettings" . }}
+{{- if not $s.encrypted }}
+{{- fail "settings.mode is file but settings.encrypted is empty: render with SETTINGS_FILE set to the encrypted settings file" }}
+{{- end }}
+{{- else }}
+{{- if not $s.config }}
+{{- fail "settings are missing: pass the values file from .github/deploy/scripts/aegis_env.py (render, or check --sample for a local try)" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegis-config
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "settings") | nindent 4 }}
+data:
+  {{- range $key, $value := $s.config }}
+  {{ $key }}: {{ $value | toString | toJson }}
+  {{- end }}
+{{- end }}
+{{- if not $s.vault }}
+{{- fail "settings.vault is missing: render the settings with this commit's .github/deploy/scripts/aegis_env.py" }}
+{{- end }}
+---
+# Where every password, token and key is: the pods read them from OCI Vault when they start
+# (aegis-vault-start), signed in as the server. Which ones each pod reads is in its own env.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegis-vault
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "settings") | nindent 4 }}
+data:
+  OCI_VAULT_OCID: {{ required "settings.vault.ocid is required" $s.vault.ocid | quote }}
+  OCI_SECRET_PREFIX: {{ $s.vault.prefix | default "" | quote }}
+  OCI_REGION: {{ $s.vault.region | default "" | quote }}
+{{- $objects := dict "aegis-db-ca" $s.dbCa }}
+{{- if not (include "aegis.fileSettings" .) }}
+{{- $_ := set $objects "aegis-kb-env" $s.kbEnv }}
+{{- $_ := set $objects "aegis-core-env" $s.coreEnv }}
+{{- end }}
+{{- range $name, $data := $objects }}
+---
+# No secret in here: passwords come from Vault (PGPASSWORD for kb, a file for Core's database).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "settings") | nindent 4 }}
+{{- if $data }}
+data:
+  {{- range $key, $value := $data }}
+  {{ $key }}: {{ $value | toString | toJson }}
+  {{- end }}
+{{- else }}
+data: {}
+{{- end }}
+{{- end }}

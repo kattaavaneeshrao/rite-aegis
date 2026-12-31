@@ -1,0 +1,28 @@
+# RiteSync reference product pack: its knowledge sources, vocabulary and golden set (TRD 20.1: packs/<product>).
+# Loaded with:  aegis-kb load-pack packs/ritesync --product-id <uuid>
+product: ritesync
+vocabulary: vocabulary.yaml
+golden: golden/questions.jsonl
+sources:
+  - name: ritesync-runbooks
+    kind: filesystem                      # pulled by the sync worker
+    root: knowledge/runbooks              # relative to this file; must be inside AEGIS_KB_FS_ALLOWED_ROOTS
+    default_acl_groups: [aegis-ops]
+    config:
+      default_doc_type: runbook
+      component_ids_by_glob:
+        "**": [ritesync]
+  - name: ritesync-catalog
+    kind: catalog                         # pushed: one record per fault / action
+    records:
+      kind: catalog
+      glob: knowledge/catalog/**/*.json
+    default_acl_groups: [aegis-ops]
+  # Past fixes, for similar-incident search. Until RiteSync gives real history, these are seeded
+  # from its error document's examples and say so in their title (Aegis story 20).
+  - name: ritesync-fix-history
+    kind: fix_history                     # pushed: one record per fix
+    records:
+      kind: fix
+      glob: knowledge/fixes/*.json
+    default_acl_groups: [aegis-ops]

@@ -1,0 +1,30 @@
+# aegis-kb sync worker as a systemd service (see aegis-kb-api.service for the install steps).
+# It pulls the sources (filesystem, git) and runs the ingestion queue. Run one or several: a source is claimed by one
+# worker at a time.
+[Unit]
+Description=aegis-kb knowledge service (sync worker)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aegis-kb
+Group=aegis-kb
+EnvironmentFile=/etc/aegis-kb.env
+ExecStart=/opt/aegis-kb/venv/bin/aegis-kb worker
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=60
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/aegis-kb
+StateDirectory=aegis-kb
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

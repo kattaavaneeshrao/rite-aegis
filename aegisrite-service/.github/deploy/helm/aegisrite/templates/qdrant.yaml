@@ -1,0 +1,66 @@
+{{- if .Values.qdrant.enabled }}
+# Off by default: the knowledge base keeps its vectors in PostgreSQL (KB_VECTOR_BACKEND=pgvector).
+# Turned on, it is the vector store at qdrant:6333 (KB_VECTOR_BACKEND=qdrant, KB_QDRANT_BASE_URL).
+{{ include "aegis.pvc" (dict "ctx" $ "name" "qdrant-data" "component" "qdrant" "size" .Values.qdrant.storage) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qdrant
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "qdrant") | nindent 4 }}
+spec:
+  selector:
+    {{- include "aegis.selector" (dict "ctx" $ "name" "qdrant") | nindent 4 }}
+  ports:
+    - name: http
+      port: 6333
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qdrant
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "qdrant") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" $ "name" "qdrant") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aegis.labels" (dict "ctx" $ "name" "qdrant") | nindent 8 }}
+    spec:
+      {{- include "aegis.podCommon" . | nindent 6 }}
+      securityContext:
+        # the -unprivileged image's user
+        {{- include "aegis.podSecurityAs" (dict "uid" 1000 "gid" 1000) | nindent 8 }}
+      containers:
+        - name: qdrant
+          image: {{ .Values.images.qdrant }}
+          ports:
+            - name: http
+              containerPort: 6333
+          readinessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 20
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.qdrant.resources | nindent 12 }}
+          securityContext:
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /qdrant/storage
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: qdrant-data
+{{- end }}

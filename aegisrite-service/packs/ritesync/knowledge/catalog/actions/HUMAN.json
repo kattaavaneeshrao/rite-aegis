@@ -1,0 +1,10 @@
+{
+  "attributes": {
+    "implemented": true,
+    "protective": false
+  },
+  "item_id": "HUMAN",
+  "kind": "action",
+  "tier": "human",
+  "title": "Operator action required"
+}

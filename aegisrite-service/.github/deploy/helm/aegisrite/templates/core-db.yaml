@@ -1,0 +1,124 @@
+{{- /*
+  Core's (Temporal's) own PostgreSQL, in the cluster: Temporal keeps its two databases here, not on
+  Aegis's external PostgreSQL (where we may create schemas but not databases). Reached at
+  core-db:5432 from the core pod only (NetworkPolicy below). Its password is read from OCI Vault
+  (CORE-DB-PASSWORD) into the pod's memory by the init container; the official image reads it from
+  POSTGRES_PASSWORD_FILE when it first creates the data directory.
+*/ -}}
+{{ include "aegis.pvc" (dict "ctx" $ "name" "core-db-data" "component" "core-db" "size" .Values.coreDb.storage) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: core-db
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "core-db") | nindent 4 }}
+spec:
+  selector:
+    {{- include "aegis.selector" (dict "ctx" $ "name" "core-db") | nindent 4 }}
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: core-db
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "core-db") | nindent 4 }}
+spec:
+  replicas: 1
+  # one at a time: the data volume is mounted by one pod
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" $ "name" "core-db") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aegis.labels" (dict "ctx" $ "name" "core-db") | nindent 8 }}
+        {{- include "aegis.vaultLabel" . | nindent 8 }}
+      annotations:
+        {{- include "aegis.checksum" (pick .Values.settings "coreEnv" "vault" "encrypted") | nindent 8 }}
+    spec:
+      {{- include "aegis.podCommon" . | nindent 6 }}
+      securityContext:
+        # the Alpine image's postgres user
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        {{- include "aegis.vaultInit" (dict "ctx" $ "files" (printf "/run/vault/core-db-password=%s" .Values.settings.vault.coreDbPassword) "uid" 70 "gid" 70) | nindent 8 }}
+      containers:
+        - name: postgres
+          image: {{ .Values.images.coreDb }}
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                {{ include "aegis.settingsKeyRef" . }}:
+                  name: aegis-core-env
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD_FILE
+              value: /run/vault/core-db-password
+            # a folder inside the volume, so the volume's own lost+found doesn't stop initdb
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec: &ready
+              command: ["sh", "-c", "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d postgres"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec: *ready
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.coreDb.resources | nindent 12 }}
+          securityContext:
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: vault
+              mountPath: /run/vault
+              readOnly: true
+            # the image's socket directory, writable by the postgres user
+            - name: run
+              mountPath: /var/run/postgresql
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: core-db-data
+        {{- include "aegis.vaultVolume" "vault" | nindent 8 }}
+        - name: run
+          emptyDir: {}
+---
+# Only Core talks to its database.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: core-db
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "core-db") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" $ "name" "core-db") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "aegis.selector" (dict "ctx" $ "name" "core") | nindent 14 }}
+      ports:
+        - port: postgres

@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# sdlc-sandbox-deploy <commit sha>
+#
+# Starts SDLC-Service's sandbox (sandboxd and the egress proxies) at one published commit, under
+# Docker on this server. Installed by infra as /usr/local/sbin/sdlc-sandbox-deploy (root:root 0755);
+# the runner's user may run it, and nothing else as root, through one sudoers rule:
+#   github-runner ALL=(root) NOPASSWD: /usr/local/sbin/sdlc-sandbox-deploy
+# The pipeline chooses only the commit (40 hex characters). Everything else is root-owned on the
+# server: /u01/sdlc-sandbox/{sandbox.env,compose.yml,run-images.json}. The registry login, if given,
+# is read from stdin (user, then token: the deploy job's own GITHUB_TOKEN) into a temporary Docker
+# config that is removed on exit, so no registry credential stays on the server.
+# On a failed start it starts the previous commit again and exits non-zero.
+set -euo pipefail
+umask 077
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+dir=/u01/sdlc-sandbox
+project=sdlc-sandbox
+fail() { echo "sdlc-sandbox-deploy: $*" >&2; exit 1; }
+
+[ $# -eq 1 ] && [[ "$1" =~ ^[0-9a-f]{40}$ ]] || { echo "usage: sdlc-sandbox-deploy <40-character commit sha>" >&2; exit 64; }
+sha="$1"
+for f in sandbox.env compose.yml run-images.json; do
+  [ -f "$dir/$f" ] && [ "$(stat -c %u "$dir/$f")" = 0 ] || fail "$dir/$f is missing or not owned by root"
+done
+
+image=$(sed -n 's/^SDLC_IMAGE=//p' "$dir/sandbox.env" | tail -1)
+[[ "$image" =~ ^ghcr\.io/[a-z0-9][a-z0-9._/-]*$ ]] || fail "SDLC_IMAGE in $dir/sandbox.env must be ghcr.io/<owner>/<repository>"
+
+image_map() { python3 - "$dir/run-images.json" "$image" "$sha" "$1" <<'PY'
+import json, sys
+path, image, sha, scanner_available = sys.argv[1:]
+run = json.load(open(path, encoding="utf-8"))
+if not isinstance(run, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in run.items()):
+    sys.exit(f"{path}: must map image keys to references")
+run["workspace"] = f"{image}:workspace-{sha}"
+run["browser"] = f"{image}:browser-{sha}"
+if scanner_available == "yes":
+    run["scanner"] = f"{image}:scanner-{sha}"
+else:
+    run.pop("scanner", None)
+print(json.dumps(run, separators=(",", ":"), sort_keys=True))
+PY
+}
+
+DOCKER_CONFIG=$(mktemp -d)
+export DOCKER_CONFIG
+trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+if IFS= read -r user && IFS= read -r token && [ -n "$token" ]; then
+  printf '%s' "$token" | docker login ghcr.io -u "$user" --password-stdin > /dev/null
+fi
+for component in service workspace browser egress; do
+  docker pull -q "$image:$component-$sha" > /dev/null || fail "cannot pull $image:$component-$sha"
+done
+scanner_available=no
+if docker pull -q "$image:scanner-$sha" > /dev/null; then
+  scanner_available=yes
+else
+  echo "sdlc-sandbox-deploy: scanner image unavailable; SDLC will use the legacy scanner" >&2
+fi
+images=$(image_map "$scanner_available") || fail "$dir/run-images.json is not valid"
+
+compose() { docker compose -p "$project" -f "$dir/compose.yml" --env-file "$dir/sandbox.env" --env-file "$1" "${@:2}"; }
+
+next="$dir/deploy.env.next"
+{
+  echo "TAG=$sha"
+  echo "DOCKER_GID=$(stat -c %g /var/run/docker.sock)"
+  echo "SDLC_SANDBOX_IMAGES=$images"
+} > "$next"
+
+if compose "$next" up -d --remove-orphans --wait --wait-timeout 300; then
+  [ -f "$dir/deploy.env" ] && mv -f "$dir/deploy.env" "$dir/deploy.env.previous"
+  mv -f "$next" "$dir/deploy.env"
+  compose "$dir/deploy.env" ps
+  echo "sandbox at $sha"
+  exit 0
+fi
+
+echo "sdlc-sandbox-deploy: the sandbox at $sha did not become healthy" >&2
+compose "$next" logs --no-color --tail=80 >&2 || true
+rm -f "$next"
+if [ -f "$dir/deploy.env" ]; then
+  echo "starting the previous commit again" >&2
+  compose "$dir/deploy.env" up -d --remove-orphans --wait --wait-timeout 300 >&2 || true
+fi
+exit 1

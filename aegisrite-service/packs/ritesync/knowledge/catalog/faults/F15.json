@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "inform",
+    "implemented": false
+  },
+  "component": "Backend API",
+  "description": null,
+  "item_id": "F15",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Code",
+  "tier": "inform",
+  "title": "Kafka publish failing",
+  "usual_fix": null
+}

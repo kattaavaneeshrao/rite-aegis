@@ -1,0 +1,957 @@
+# CI-CD: the one workflow for aegisrite-service.
+#
+#   pull request         tests, chart and settings checks, image builds and scans. Nothing is pushed or deployed.
+#   push to dev / sit    the same, then the images go to GHCR and Helm deploys that environment
+#   push to main, aegis-v2, release/*   tests and checks only
+#   nightly              every test area, and a fresh vulnerability scan of both images
+#   Run workflow         (Actions tab) on dev or sit: deploys that branch to its environment;
+#                        on any other branch: the checks only
+#
+# Jobs:
+#   changes        which areas the change touched (their tests run only then), and where it deploys
+#   <tests>        backend, policy, kb, connectors, auth, observability (as before)
+#   deploy-check   the Helm chart, the settings list and this file are valid
+#   images         aegis-backend and aegis-kb built and scanned (HIGH/CRITICAL with a fix fail the run)
+#   ci-ok          the single check to require before merging
+#   publish        after ci-ok, on a deploy only: pushes ghcr.io/<owner>/<repo> tags backend-<sha>, kb-<sha>
+#                  (and backend-<env>, kb-<env>) with the job's own GITHUB_TOKEN: no registry credential is stored
+#   deploy         on the self-hosted runner of that environment's server (label aegis-dev / aegis-sit), in the GitHub Environment dev or sit, with that
+#                  GitHub's own OIDC sign-in (no stored login): `helm upgrade --atomic` with the settings as part of the
+#                  release (a rollback restores both), then a smoke test
+#
+# The GitHub Environments dev and sit must allow only their own branch to deploy (Settings > Environments >
+# Deployment branches): that is what keeps their secrets, and the cluster, out of reach of other branches and
+# pull requests. What GitHub needs: .github/deploy/README.md and .github/deploy/SETTINGS.md.
+# Rolling back: re-run the deploy job of an earlier run (it deploys that run's commit), or `helm rollback`.
+name: CI-CD
+
+on:
+  pull_request:
+  push:
+    branches: [main, aegis-v2, "release/*", dev, sit]
+  schedule:
+    - cron: "0 1 * * *" # 01:00 UTC, 06:30 IST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only a pull request's older run is cancelled by a newer one. Every other run finishes, so a
+# deploy is never stopped half-way (which would leave Helm's release locked). The nightly run has a
+# queue of its own, so it can never take the place of a waiting push run.
+concurrency:
+  group: ci-cd-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: changes (which areas were touched)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # paths-filter lists the files of a pull request through the API
+    # A pull request or a push checks the areas it touched; the nightly run and a manual run check them all.
+    outputs:
+      kb: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.kb == 'true' }}
+      connectors: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.connectors == 'true' }}
+      auth: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.auth == 'true' }}
+      observability: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.observability == 'true' }}
+      deploy_env: ${{ steps.target.outputs.deploy_env }}
+      # The branch's environment on every push to dev or sit: the images are published then, whether
+      # or not the server is ready (deploy_env says that), so GHCR is in use before the first deploy.
+      publish_env: ${{ steps.target.outputs.publish_env }}
+      # Today's date (UTC), a build argument of every image: the layer that installs Debian's
+      # security fixes is rebuilt once a day instead of coming from the build cache for ever.
+      apt_day: ${{ steps.target.outputs.apt_day }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # On a push, it compares the pushed commits with the branch before the push.
+      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        id: filter
+        with:
+          filters: |
+            kb:
+              - "services/kb/**"
+              - "sdk/redaction/**"
+              - "sdk/vault-start/**"
+              - "schemas/**"
+              - "packs/**"
+              - "scripts/smoke.py"
+              - "docker/kb/**"
+              - "docs/**"
+              - ".github/workflows/ci-cd.yml"
+            connectors:
+              - "sdk/connector/**"
+              - "sdk/redaction/**"
+              - "connectors/**"
+              - "docker/observability/loki/**"
+              - ".github/workflows/ci-cd.yml"
+            auth:
+              - "services/auth/**"
+              - ".github/workflows/ci-cd.yml"
+            observability:
+              - "docker/observability/**"
+              - ".github/workflows/ci-cd.yml"
+      # A push (or manual run) on dev or sit always publishes its images. It deploys, to that branch's
+      # environment, only when switched on there: the repository variable K8S_DEPLOY_ENABLED names the
+      # environment (e.g. "dev" or "dev sit"), and the cluster is set up (K8S_API_CA, set from what
+      # make-deployer.sh prints, the last step of .github/deploy/SERVER-SETUP.md). The images go to
+      # GitHub's own registry, which needs no setting. Otherwise the run tests, scans and publishes,
+      # and stays green.
+      - name: Where this run deploys
+        id: target
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          K8S_API_CA: ${{ vars.K8S_API_CA }}
+          ENABLED: ${{ vars.K8S_DEPLOY_ENABLED }}
+        run: |
+          case "$EVENT:$REF" in
+            push:refs/heads/dev | workflow_dispatch:refs/heads/dev) target=dev ;;
+            push:refs/heads/sit | workflow_dispatch:refs/heads/sit) target=sit ;;
+            *) target= ;;
+          esac
+          publish=$target
+          echo "publish_env=$publish" >> "$GITHUB_OUTPUT"
+          if [ -n "$target" ]; then
+            if ! printf '%s\n' $ENABLED | tr ',' '\n' | grep -qx "$target"; then
+              echo "::notice title=Deploy to $target is off::Images published only. To deploy $target too, add $target to the repository variable K8S_DEPLOY_ENABLED (now: ${ENABLED:-not set}; e.g. \"dev\" or \"dev sit\")."
+              target=
+            elif [ -z "$K8S_API_CA" ]; then
+              echo "::notice title=Deploy to $target skipped::The server isn't set up yet (repository variable K8S_API_CA missing). Tests and scans ran and the images are published; deploying starts by itself once it's set (.github/deploy/SERVER-SETUP.md, SETTINGS.md)."
+              target=
+            fi
+          fi
+          echo "deploy_env=$target" >> "$GITHUB_OUTPUT"
+          echo "apt_day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+          echo "event=$EVENT ref=$REF publishes for: ${publish:-nothing}, deploys to: ${target:-nowhere}"
+
+  # ---- tests: unchanged from the original CI workflow ----
+  backend:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg16
+        env:
+          POSTGRES_USER: aegis
+          POSTGRES_PASSWORD: aegis_dev_secret
+          POSTGRES_DB: aegis_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U aegis -d aegis_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7.2.6-alpine
+        ports:
+          - 127.0.0.1:6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql+asyncpg://aegis:aegis_dev_secret@127.0.0.1:5432/aegis_test
+      TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      AEGIS_WORKFLOW_TESTS: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: pip install -r requirements.txt
+      # The signals service runs the connector SDK, the Loki connector and the shared redaction
+      # library (decisions G1, G3).
+      - run: pip install ../sdk/connector ../sdk/redaction ../connectors/loki-tail
+      # The images' start command, which reads secrets from OCI Vault (sdk/vault-start).
+      - run: pip install "../sdk/vault-start[dev]"
+      - name: Vault start command (lint, types, tests)
+        working-directory: sdk/vault-start
+        run: |
+          python -m ruff check src tests
+          python -m ruff format --check src tests
+          python -m mypy
+          python -m pytest -q
+      # Settings have no built-in fallbacks and .env isn't committed, so CI uses the
+      # documented example. Tests reach the database through TEST_DATABASE_URL above.
+      - name: Settings from .env.example
+        run: cp ../.env.example ../.env
+      - name: Lint
+        run: python -m ruff check app tests alembic
+      - name: Type-check
+        run: |
+          python -m mypy app
+          python -m mypy --explicit-package-bases tests
+      - name: Gate contract is up to date
+        run: |
+          python -m app.schemas.gate
+          git diff --exit-code -- ../contracts/decision-gate
+      - name: Signal contracts are up to date
+        run: |
+          python -m app.schemas.signals
+          git diff --exit-code -- ../schemas/signals
+      - name: Compose file is valid with the example settings
+        run: docker compose --env-file ../.env.example -f ../docker/docker-compose.yml config --quiet
+      - name: Migrations render offline, up and down
+        run: |
+          python -m alembic upgrade head --sql > /dev/null
+          python -m alembic downgrade head:base --sql > /dev/null
+      - name: Tests (PostgreSQL and Core's time-skipping test server)
+        run: python -m pytest -q
+      - name: Contracts
+        run: |
+          python -c "import yaml; from openapi_spec_validator import validate; validate(yaml.safe_load(open('../contracts/action-endpoint.v1.yaml')))"
+          python -m ruff check --config pyproject.toml ../policies/tools
+
+  policy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: open-policy-agent/setup-opa@34a30e8a924d1b03ce2cf7abe97250bbb1f332b5 # v2
+        with:
+          version: 1.0.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Generated matrix is up to date
+        run: |
+          python policies/tools/generate_matrix.py
+          git diff --exit-code -- policies/tests/matrix
+      - name: Policy tests at 100% coverage
+        run: |
+          opa check policies/aegis
+          opa test policies -v --timeout 120s
+          opa test policies --timeout 120s --coverage --threshold 100 > /dev/null
+      - name: A policy change bumps the policy version
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          base="origin/$BASE_REF"
+          if git diff --quiet "$base" -- policies/aegis; then exit 0; fi
+          if git diff "$base" -- policies/aegis/meta.rego | grep -q '^+version :='; then exit 0; fi
+          echo "policies/aegis changed but policies/aegis/meta.rego keeps the same version" >&2
+          exit 1
+
+  # ---- knowledge service (services/kb) ----
+  kb-quality:
+    name: lint, types, unit and contract tests
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.kb == 'true'
+    defaults:
+      run:
+        working-directory: services/kb
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: services/kb/uv.lock
+      - run: uv sync --frozen --python 3.12
+      - name: ruff
+        run: uv run ruff check src tests && uv run ruff format --check src tests
+      - name: mypy (strict)
+        run: uv run mypy
+      - name: contracts are current (OpenAPI + record schemas)
+        run: uv run aegis-kb export-contracts --out ../../schemas --check
+      - name: unit + contract tests (no containers)
+        run: uv run pytest -m "not integration" --cov --cov-report=xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage
+          path: services/kb/coverage.xml
+
+  kb-integration:
+    name: integration tests (PostgreSQL, pgvector, Qdrant)
+    runs-on: ubuntu-latest
+    needs: [changes, kb-quality]
+    if: needs.changes.outputs.kb == 'true'
+    defaults:
+      run:
+        working-directory: services/kb
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg16 # PostgreSQL 16 plus the vector extension the pgvector store needs
+        env:
+          POSTGRES_USER: aegis
+          POSTGRES_PASSWORD: aegis
+          POSTGRES_DB: aegis
+        ports: ["127.0.0.1:5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U aegis" --health-interval 5s --health-timeout 3s --health-retries 20
+      qdrant:
+        image: qdrant/qdrant:v1.19.1
+        ports: ["127.0.0.1:6333:6333"]
+    env:
+      AEGIS_TEST_PG_URL: postgresql+asyncpg://aegis:aegis@127.0.0.1:5432/aegis
+      AEGIS_TEST_PGVECTOR_URL: postgresql+asyncpg://aegis:aegis@127.0.0.1:5432/aegis
+      AEGIS_TEST_QDRANT_URL: http://127.0.0.1:6333
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: services/kb/uv.lock
+      - run: uv sync --frozen --python 3.12
+      - run: uv run pytest -m integration --cov --cov-fail-under=0
+
+  kb-security:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    needs: [changes, kb-quality]
+    if: needs.changes.outputs.kb == 'true'
+    defaults:
+      run:
+        working-directory: services/kb
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - run: uv sync --frozen --python 3.12
+      # CVE-2026-137940 (Pillow, moderate; 22 Dec 2026): no fixed release yet (13.0.0 is the latest). It needs ImageMath,
+      # which neither kb nor its PDF libraries use. Remove the exception once a fixed Pillow is out, and update uv.lock.
+      - run: uv export --no-dev --no-hashes -o requirements.txt >/dev/null && uv run pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
+
+  kb-image:
+    name: image (build, SBOM, scan, sign)
+    runs-on: ubuntu-latest
+    needs: [changes, kb-quality, kb-integration]
+    if: needs.changes.outputs.kb == 'true'
+    defaults:
+      run:
+        working-directory: services/kb
+    permissions:
+      contents: read
+      id-token: write # keyless cosign signing
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: services/kb
+          # kb depends on the shared redaction library (decision G3), outside its context, and on the
+          # start command that reads secrets from OCI Vault.
+          build-contexts: |
+            redaction=sdk/redaction
+            vaultstart=sdk/vault-start
+          build-args: APT_REFRESH=${{ needs.changes.outputs.apt_day }}
+          load: true
+          tags: aegis-kb:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: compose file is valid
+        working-directory: .
+        run: |
+          cp docker/kb/.env.example docker/kb/.env
+          docker compose -f docker/kb/docker-compose.yml --env-file docker/kb/.env config -q
+          docker compose -f docker/kb/docker-compose.yml --profile rerank --env-file docker/kb/.env config -q
+      - name: the image starts and its CLI works
+        run: docker run --rm aegis-kb:ci --help
+      - name: SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          image: aegis-kb:ci
+          artifact-name: aegis-kb.sbom.spdx.json
+      - name: vulnerability scan (fails on HIGH or CRITICAL with a fix available)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0, pinned to the commit
+        with:
+          image-ref: aegis-kb:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+        if: github.ref == 'refs/heads/main'
+      - name: sign (main only; pushing to a registry is added when Rite's registry is chosen)
+        if: github.ref == 'refs/heads/main'
+        run: echo "image signing runs here once the image is pushed to the registry (cosign sign --yes <ref>@<digest>)"
+
+  # ---- connector SDK, redaction library, Loki connector ----
+  connectors-sdk:
+    needs: changes
+    if: needs.changes.outputs.connectors == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: sdk/connector
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: python -m ruff check src tests
+      - run: python -m ruff format --check src tests
+      - run: python -m mypy
+      - run: python -m pytest --cov
+
+  # Aegis's one redaction library (decision G3). Its zero-leak corpus must stay green.
+  connectors-redaction:
+    needs: changes
+    if: needs.changes.outputs.connectors == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: sdk/redaction
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: python -m ruff check src tests
+      - run: python -m ruff format --check src tests
+      - run: python -m mypy
+      - run: python -m pytest
+
+  connectors-loki-tail:
+    needs: changes
+    if: needs.changes.outputs.connectors == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: connectors/loki-tail
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ../../sdk/connector
+      - run: pip install -e ".[dev]"
+      - run: python -m ruff check src tests examples
+      - run: python -m ruff format --check src tests examples
+      - run: python -m mypy
+      - run: python -m pytest --cov
+      - name: Start two real Lokis (single-tenant and multi-tenant)
+        working-directory: .
+        run: |
+          sed 's/^auth_enabled: false/auth_enabled: true/' docker/observability/loki/loki.yml > "$RUNNER_TEMP/loki-auth.yml"
+          docker run -d --name loki-it -p 127.0.0.1:3131:3100 \
+            -v "$PWD/docker/observability/loki/loki.yml:/etc/loki/loki.yml:ro" \
+            grafana/loki:3.4.2 -config.file=/etc/loki/loki.yml
+          docker run -d --name loki-it-auth -p 127.0.0.1:3132:3100 \
+            -v "$RUNNER_TEMP/loki-auth.yml:/etc/loki/loki.yml:ro" \
+            grafana/loki:3.4.2 -config.file=/etc/loki/loki.yml
+          for port in 3131 3132; do
+            for i in $(seq 1 60); do
+              curl -fsS "http://127.0.0.1:$port/ready" >/dev/null 2>&1 && break
+              sleep 2
+            done
+            curl -fsS "http://127.0.0.1:$port/ready"
+          done
+      - name: Integration tests
+        env:
+          AEGIS_TEST_LOKI_URL: http://127.0.0.1:3131
+          AEGIS_TEST_LOKI_AUTH_URL: http://127.0.0.1:3132
+        run: python -m pytest -m integration -v
+      - name: Loki logs on failure
+        if: failure()
+        working-directory: .
+        run: |
+          docker logs loki-it 2>&1 | tail -50
+          docker logs loki-it-auth 2>&1 | tail -50
+
+  # ---- sign-in service (services/auth) ----
+  auth:
+    needs: changes
+    if: needs.changes.outputs.auth == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: services/auth
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - run: uv sync
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy src
+      - run: uv run pytest -q
+      - name: The image builds
+        run: docker build -t aegis-auth .
+
+  # ---- observability stack (docker/observability) ----
+  observability-stack:
+    needs: changes
+    if: needs.changes.outputs.observability == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: docker/observability
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configuration is valid
+        run: |
+          cp .env.example .env
+          docker compose --env-file .env --profile sample config --quiet
+          docker run --rm -v "$PWD/prometheus:/p:ro" --entrypoint promtool prom/prometheus:v3.2.1 check config /p/prometheus.yml
+          docker run --rm -v "$PWD/prometheus:/p:ro" --entrypoint promtool prom/prometheus:v3.2.1 check rules /p/rules/stack.yml /p/rules/slo.yml
+          docker run --rm -v "$PWD/prometheus:/p:ro" -w /p/tests --entrypoint promtool prom/prometheus:v3.2.1 test rules slo_test.yml
+          docker run --rm -v "$PWD/loki/loki.yml:/l.yml:ro" grafana/loki:3.4.2 -config.file=/l.yml -verify-config
+          for f in alloy/config.d/*.alloy; do
+            docker run --rm -v "$PWD/$f:/c.alloy:ro" grafana/alloy:v1.7.5 fmt /c.alloy > /dev/null
+          done
+          for f in grafana/dashboards/*.json; do python3 -m json.tool "$f" > /dev/null; done
+
+      - name: Start the stack
+        run: docker compose --env-file .env --profile sample up -d --build
+
+      - name: Smoke test (logs, redaction, metrics, traces, alerts, dashboards, retention)
+        run: python3 smoke.py
+
+      - name: Container logs on failure
+        if: failure()
+        run: docker compose --env-file .env --profile sample logs --no-color --tail=200
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose --env-file .env --profile sample down -v
+
+  # ---- the Helm chart, the settings list and this workflow (.github/deploy) ----
+  deploy-check:
+    name: deploy check (chart, settings, workflow)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CHART: .github/deploy/helm/aegisrite
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.16.4
+      # Every key of .env.example is sent to the cluster or listed as not used there, the deploy
+      # job passes every secret the settings need, and .env.example's values make valid settings.
+      # Both forms of the settings: GitHub's variables, and the encrypted settings file (SETTINGS.md).
+      - name: Settings list matches .env.example and this workflow
+        run: |
+          python3 .github/deploy/scripts/aegis_env.py check --sample "$RUNNER_TEMP/settings.json" \
+            --sample-file "$RUNNER_TEMP/settings-file.json"
+      # The settings file's decrypt-check-write (aegis_env.py apply), with real age encryption: pyrage,
+      # as the backend image has it (backend/requirements.txt).
+      - name: Settings file tests
+        run: |
+          # a virtualenv: Ubuntu's own python3 refuses pip installs (PEP 668)
+          python3 -m venv "$RUNNER_TEMP/settings-venv"
+          "$RUNNER_TEMP/settings-venv/bin/pip" install --quiet "pyrage>=1.4.0,<2.0.0"
+          "$RUNNER_TEMP/settings-venv/bin/python" -m unittest discover -s .github/deploy/scripts -p "test_aegis_env.py" -v
+      - name: Chart lints and renders valid objects for dev and sit
+        run: |
+          bash .github/deploy/scripts/sync-chart-files.sh
+          for env in dev sit; do
+            for form in settings settings-file; do
+              args=(-f "$CHART/values.yaml" -f "$CHART/values-$env.yaml" -f "$RUNNER_TEMP/$form.json"
+                    --set-string image.repository=ci/aegisrite-service --set-string image.tag=ci
+                    --set ingress.enabled=true --set-string ingress.host=aegis-$env.example.com)
+              helm lint --strict "$CHART" "${args[@]}"
+              helm template aegis "$CHART" --namespace "aegis-$env" "${args[@]}" > "$RUNNER_TEMP/$env-$form.yaml"
+              # kubeconform from its pinned image (as actionlint below), not a tarball piped into tar
+              docker run --rm -v "$RUNNER_TEMP:/w:ro" ghcr.io/yannh/kubeconform:v0.6.7 \
+                -strict -summary -kubernetes-version 1.31.0 "/w/$env-$form.yaml"
+            done
+          done
+      - name: Workflow syntax (actionlint)
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color -shellcheck=
+
+  # ---- the deployable images: built and scanned on every run, nightly too; nothing is pushed here ----
+  images:
+    name: image ${{ matrix.component }} (build, scan)
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: backend # backend, worker, celery-worker, celery-beat, signals (and the packs kb reads)
+            context: .
+            file: backend/Dockerfile
+            build-contexts: ""
+          - component: kb # kb-api (and its migrations), kb-worker
+            context: services/kb
+            file: services/kb/Dockerfile
+            build-contexts: |
+              redaction=sdk/redaction
+              vaultstart=sdk/vault-start
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          build-contexts: ${{ matrix.build-contexts }}
+          platforms: linux/amd64
+          load: true
+          tags: aegis-${{ matrix.component }}:ci
+          build-args: APT_REFRESH=${{ needs.changes.outputs.apt_day }}
+          cache-from: type=gha,scope=image-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.component }}
+      - name: Vulnerability scan (fails on HIGH or CRITICAL with a fix available)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0, pinned to the commit
+        with:
+          image-ref: aegis-${{ matrix.component }}:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  # ---- the single check to require before merging ----
+  ci-ok:
+    name: ci-ok
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs:
+      - changes
+      - backend
+      - policy
+      - kb-quality
+      - kb-integration
+      - kb-security
+      - kb-image
+      - connectors-sdk
+      - connectors-redaction
+      - connectors-loki-tail
+      - auth
+      - observability-stack
+      - deploy-check
+      - images
+    steps:
+      - name: Every job succeeded or was skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          always = {"changes", "backend", "policy", "deploy-check", "images"}
+          bad = []
+          for name, job in needs.items():
+              result = job["result"]
+              print(f"{name:24} {result}")
+              ok = {"success"} if name in always else {"success", "skipped"}
+              if result not in ok:
+                  bad.append(f"{name} ({result})")
+          if bad:
+              print("Not green: " + ", ".join(bad), file=sys.stderr)
+              sys.exit(1)
+          PY
+
+  # ---- push the images, only once everything is green and only for a deploy ----
+  # Rebuilt from the build cache the images job just filled, so the layers are the ones it scanned.
+  # To GitHub's own registry (GHCR), with this job's GITHUB_TOKEN: no registry account or token is
+  # stored anywhere. The package is private and linked to this repository.
+  publish:
+    name: publish ${{ matrix.component }} to GHCR
+    needs: [changes, ci-ok]
+    if: >-
+      !cancelled() && needs.changes.outputs.publish_env != '' && needs.ci-ok.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io/<owner>/<repo>, and prune its old versions
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - component: backend
+            context: .
+            file: backend/Dockerfile
+            build-contexts: ""
+          - component: kb
+            context: services/kb
+            file: services/kb/Dockerfile
+            build-contexts: |
+              redaction=sdk/redaction
+              vaultstart=sdk/vault-start
+    env:
+      DEPLOY_ENV: ${{ needs.changes.outputs.publish_env }} # the env tag: backend-dev, kb-dev
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          build-contexts: ${{ matrix.build-contexts }}
+          platforms: linux/amd64
+          # the same day as the images job of this run, so the cached, scanned layers are reused
+          build-args: APT_REFRESH=${{ needs.changes.outputs.apt_day }}
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ matrix.component }}-${{ github.sha }}
+            ${{ env.IMAGE }}:${{ matrix.component }}-${{ env.DEPLOY_ENV }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=image-${{ matrix.component }}
+      # GitHub's package storage is limited: keep the newest versions (every deploy pushes two
+      # images; sit can lag dev), remove older ones. A pod restarting uses the copy on the server.
+      - name: Remove old image versions
+        if: matrix.component == 'backend'
+        uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5
+        with:
+          package-name: ${{ github.event.repository.name }}
+          package-type: container
+          min-versions-to-keep: 200
+      - name: Summary
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: echo "Pushed \`$IMAGE:$COMPONENT-$GITHUB_SHA\` and \`:$COMPONENT-$DEPLOY_ENV\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---- deploy to Kubernetes (dev or sit) ----
+  deploy:
+    name: deploy ${{ needs.changes.outputs.deploy_env }}
+    needs: [changes, publish]
+    if: >-
+      !cancelled() && needs.changes.outputs.deploy_env != '' && needs.publish.result == 'success'
+    # The self-hosted runner on the Kubernetes server. It holds no credentials itself: the cluster
+    # login is GitHub's short-lived identity token for this job (OIDC), which k3s trusts only for this
+    # repository's jobs in the dev and sit environments and binds to that environment's namespace.
+    # The runner on that environment's server, registered by infra with the label aegis-<env>
+    # (aegis-dev), so a deploy never lands on another environment's server.
+    runs-on: [self-hosted, "aegis-${{ needs.changes.outputs.deploy_env }}"]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write # the OIDC token the job signs in to k3s with; nothing is stored
+      packages: read # this job's GITHUB_TOKEN becomes the cluster's pull login for this deploy
+    environment:
+      name: ${{ needs.changes.outputs.deploy_env }} # its variables and secrets are the settings
+    concurrency:
+      group: deploy-${{ needs.changes.outputs.deploy_env }}
+      cancel-in-progress: false # deploys queue; one never stops half-way for another
+    env:
+      DEPLOY_ENV: ${{ needs.changes.outputs.deploy_env }}
+      # dev is the namespace aegisrite (shared with the console, aegisrite-web); sit's is still to be decided
+      NAMESPACE: ${{ vars.K8S_NAMESPACE || (needs.changes.outputs.deploy_env == 'dev' && 'aegisrite' || format('aegis-{0}', needs.changes.outputs.deploy_env)) }}
+      RELEASE: aegis
+      CHART: .github/deploy/helm/aegisrite
+      IMAGE_TAG: ${{ github.sha }}
+      # The first deploy downloads the embedding model (about 2 GB) before TEI is ready.
+      HELM_TIMEOUT: ${{ vars.HELM_TIMEOUT || '30m' }}
+    steps:
+      # This environment's own settings are in (its variables are only visible here): until then it
+      # ends green with a notice, so sit can be set up after dev. Everything below runs only if so.
+      - name: Is this environment set up?
+        id: ready
+        env:
+          OCI_VAULT_OCID: ${{ vars.OCI_VAULT_OCID }}
+          POSTGRES_HOST: ${{ vars.POSTGRES_HOST }}
+          SETTINGS_FILE: ${{ vars.SETTINGS_FILE }}
+        run: |
+          missing=()
+          # where the vault is: a GitHub variable, or with the settings file the server's settings.conf
+          # beside it (render then checks it and names what is missing)
+          [ -n "$OCI_VAULT_OCID" ] || [ -n "$SETTINGS_FILE" ] || missing+=(OCI_VAULT_OCID)
+          # the settings: GitHub's variables (POSTGRES_HOST stands for them) or the settings file
+          [ -n "$POSTGRES_HOST" ] || [ -n "$SETTINGS_FILE" ] || missing+=("POSTGRES_HOST or SETTINGS_FILE")
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::notice title=$DEPLOY_ENV isn't set up yet::Variables of the GitHub environment $DEPLOY_ENV missing: ${missing[*]} (.github/deploy/SETTINGS.md). Nothing was deployed; the next push deploys once they're set."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.ready.outputs.ready == 'true'
+      # helm and kubectl are downloaded fresh into this job's own temp folder and checked against
+      # their published SHA-256, never taken from the runner's shared tool cache: a file another
+      # job left on this machine can't stand in for them.
+      - name: helm and kubectl (fresh, checksum verified)
+        if: steps.ready.outputs.ready == 'true'
+        env:
+          HELM_VERSION: v3.16.4
+          KUBECTL_VERSION: v1.31.4
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/deploy-bin"; rm -rf "$bin"; mkdir -p "$bin"; cd "$bin"
+          curl -fsSLo helm.tgz "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
+          echo "$(curl -fsSL "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz.sha256sum" | cut -d' ' -f1)  helm.tgz" | sha256sum -c -
+          tar -xzf helm.tgz --strip-components=1 linux-amd64/helm
+          curl -fsSLo kubectl "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl"
+          echo "$(curl -fsSL "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl.sha256")  kubectl" | sha256sum -c -
+          chmod 755 helm kubectl; rm -f helm.tgz
+          echo "$bin" >> "$GITHUB_PATH"
+          ./helm version --short; ./kubectl version --client=true | head -1
+
+      # A kubeconfig with no secret in it: the API server's address and CA (repository variables,
+      # printed by make-deployer.sh) and, as the login, GitHub's OIDC token for this job, fetched
+      # by .github/deploy/scripts/github-oidc-token.py and fetched again when it runs out.
+      - name: Cluster access (GitHub OIDC, this environment's namespace only)
+        if: steps.ready.outputs.ready == 'true'
+        env:
+          K8S_API_SERVER: ${{ vars.K8S_API_SERVER || 'https://127.0.0.1:6443' }}
+          K8S_API_CA: ${{ vars.K8S_API_CA }}
+        run: |
+          command -v python3 > /dev/null || { echo "::error::python3 is not installed on this runner"; exit 1; }
+          if [ -z "$K8S_API_CA" ]; then
+            echo "::error::Missing repository variable K8S_API_CA: the line .github/deploy/scripts/make-deployer.sh prints"
+            exit 1
+          fi
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$KUBECONFIG" >> "$GITHUB_ENV"
+          plugin="$GITHUB_WORKSPACE/.github/deploy/scripts/github-oidc-token.py"
+          ( umask 077; cat > "$KUBECONFIG" <<KC
+          apiVersion: v1
+          kind: Config
+          clusters:
+            - name: aegis
+              cluster:
+                server: $K8S_API_SERVER
+                certificate-authority-data: $K8S_API_CA
+          users:
+            - name: github-actions
+              user:
+                exec:
+                  apiVersion: client.authentication.k8s.io/v1
+                  command: python3
+                  args: ["$plugin"]
+                  interactiveMode: Never
+          contexts:
+            - name: deploy
+              context: { cluster: aegis, user: github-actions, namespace: $NAMESPACE }
+          current-context: deploy
+          KC
+          )
+          if [ "$(kubectl auth can-i create deployments -n "$NAMESPACE")" != yes ]; then
+            echo "::error::This job can't manage namespace $NAMESPACE. Was k3s installed with .github/deploy/k3s/authentication-config.yaml, and has make-deployer.sh been run for $NAMESPACE $DEPLOY_ENV? (.github/deploy/SERVER-SETUP.md)"
+            kubectl auth whoami 2>&1 | sed 's/^/  /' || true
+            exit 1
+          fi
+          if [ "$(kubectl auth can-i create namespaces || true)" = yes ]; then
+            echo "::warning::This job's sign-in has cluster-wide rights; it should be bound to $NAMESPACE only (make-deployer.sh)."
+          fi
+          echo "Deploying $DEPLOY_ENV to namespace $NAMESPACE as $(kubectl auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null || echo 'the GitHub environment')"
+
+      # The cluster pulls Aegis's images from GHCR with this job's own GITHUB_TOKEN (packages: read),
+      # written as the Secret registry-pull (the console's deploys write registry-pull-web, so the two
+      # never replace each other's) before Helm runs, so this deploy's pods and the Vault
+      # check can pull. The token stops working when the job ends; the images stay on the server and
+      # pods that restart use them. A pod that needs a pull later (the server rebuilt, its image
+      # cache cleared) gets ImagePullBackOff until the deploy is run again. Not part of the Helm release.
+      - name: Registry login for this deploy
+        if: steps.ready.outputs.ready == 'true'
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # server-side apply: no last-applied annotation holding a copy of the Secret
+          python3 - <<'PY' | kubectl -n "$NAMESPACE" apply --server-side --force-conflicts --field-manager=aegis-deploy -f - > /dev/null
+          import base64, json, os
+          auth = base64.b64encode(f"{os.environ['GITHUB_ACTOR']}:{os.environ['REGISTRY_TOKEN']}".encode()).decode()
+          config = {"auths": {"ghcr.io": {"auth": auth}}}
+          print(json.dumps({
+              "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/dockerconfigjson",
+              "metadata": {"name": "registry-pull", "labels": {"app.kubernetes.io/part-of": "aegis"}},
+              "data": {".dockerconfigjson": base64.b64encode(json.dumps(config).encode()).decode()},
+          }))
+          PY
+          echo "registry-pull updated for this deploy (ghcr.io, valid while this job runs)"
+
+      # The settings (this environment's variables) are checked against .env.example: a missing one
+      # fails here, named, before anything changes. They go into the release with the pods, so
+      # --atomic rolls both back together. No password, token or key passes through here: the pods
+      # read them from OCI Vault when they start (settings.vault names them; .github/deploy/SETTINGS.md).
+      # With the variable SETTINGS_FILE, the settings are an age-encrypted file on this server: only
+      # its ciphertext goes into the release, and the chart's hook settings-apply decrypts and checks
+      # it in the cluster before anything changes (this runner can't reach OCI, so never holds the key).
+      - name: Helm upgrade
+        if: steps.ready.outputs.ready == 'true'
+        env:
+          VARS_JSON: ${{ toJSON(vars) }}
+          POSTGRES_CA_PEM: ${{ secrets.POSTGRES_CA_PEM }}
+          STORAGE_CLASS: ${{ vars.K8S_STORAGE_CLASS }}
+          INGRESS_HOST: ${{ vars.AEGIS_INGRESS_HOST }}
+          INGRESS_CLASS: ${{ vars.K8S_INGRESS_CLASS }}
+          INGRESS_TLS_SECRET: ${{ vars.AEGIS_INGRESS_TLS_SECRET }}
+        run: |
+          settings="$RUNNER_TEMP/settings.json"
+          trap 'rm -f "$settings"' EXIT
+          python3 .github/deploy/scripts/aegis_env.py render --environment "$DEPLOY_ENV" --out "$settings"
+          bash .github/deploy/scripts/sync-chart-files.sh
+          args=(upgrade --install "$RELEASE" "$CHART" --namespace "$NAMESPACE"
+                -f "$CHART/values.yaml" -f "$CHART/values-$DEPLOY_ENV.yaml" -f "$settings"
+                --set-string "image.repository=ghcr.io/${GITHUB_REPOSITORY,,}"
+                --set-string "image.tag=$IMAGE_TAG"
+                --atomic --timeout "$HELM_TIMEOUT" --history-max 10)
+          if [ -n "$STORAGE_CLASS" ]; then args+=(--set-string "storageClass=$STORAGE_CLASS"); fi
+          if [ -n "$INGRESS_HOST" ]; then
+            args+=(--set ingress.enabled=true --set-string "ingress.host=$INGRESS_HOST")
+            if [ -n "$INGRESS_CLASS" ]; then args+=(--set-string "ingress.className=$INGRESS_CLASS"); fi
+            if [ -n "$INGRESS_TLS_SECRET" ]; then args+=(--set-string "ingress.tlsSecret=$INGRESS_TLS_SECRET"); fi
+          fi
+          helm "${args[@]}"
+
+      # A failed check rolls the release back to the one before (images and settings), as --atomic
+      # does for pods that never become healthy; on a first install there is none to go back to.
+      - name: Smoke test
+        if: steps.ready.outputs.ready == 'true'
+        run: |
+          kubectl -n "$NAMESPACE" get pods -o wide
+          check() {
+            kubectl -n "$NAMESPACE" exec deploy/backend -c backend -- python -c \
+              "import urllib.request; print(urllib.request.urlopen('$1', timeout=5).status)" > /dev/null
+            echo "ok  $1"
+          }
+          if check http://localhost:8000/health && check http://opa:8181/health && check http://kb-api:8000/healthz; then
+            exit 0
+          fi
+          echo "::error::Smoke test failed"
+          if [ "$(helm -n "$NAMESPACE" history "$RELEASE" -o json | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" -gt 1 ]; then
+            echo "Rolling back to the previous release"
+            helm -n "$NAMESPACE" rollback "$RELEASE" 0 --wait --timeout "$HELM_TIMEOUT"
+          fi
+          exit 1
+
+      - name: What went wrong
+        if: failure()
+        run: |
+          [ -s "${KUBECONFIG:-}" ] || exit 0
+          kubectl -n "$NAMESPACE" get pods -o wide || true
+          kubectl -n "$NAMESPACE" get events --sort-by=.lastTimestamp | tail -40 || true
+          for pod in $(kubectl -n "$NAMESPACE" get pods -o jsonpath='{range .items[?(@.status.phase!="Succeeded")]}{.metadata.name}{"\n"}{end}'); do
+            ready=$(kubectl -n "$NAMESPACE" get pod "$pod" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')
+            [ "$ready" = True ] && continue
+            echo "::group::$pod"
+            kubectl -n "$NAMESPACE" describe pod "$pod" | tail -30
+            kubectl -n "$NAMESPACE" logs "$pod" --all-containers --tail=80 || true
+            echo "::endgroup::"
+          done
+          helm -n "$NAMESPACE" history "$RELEASE" || true
+
+      - name: Summary
+        if: success() && steps.ready.outputs.ready == 'true'
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          revision=$(helm -n "$NAMESPACE" history "$RELEASE" --max 1 -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)[-1]["revision"])')
+          {
+            echo "### Deployed to $DEPLOY_ENV"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Namespace | \`$NAMESPACE\` |"
+            echo "| Images | \`$image:backend-$IMAGE_TAG\`, \`$image:kb-$IMAGE_TAG\` |"
+            echo "| Helm revision | $revision |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The runner keeps no cluster login between jobs.
+      - name: Remove the kubeconfig
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kubeconfig"

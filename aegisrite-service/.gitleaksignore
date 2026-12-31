@@ -1,0 +1,103 @@
+# Made-up secrets that are still in old commits, each reviewed. One line is one finding: commit:file:rule:line, so
+# anything new is still reported. The files themselves no longer hold them (tests/fake_secrets.py in each project).
+# Never add a real secret here: revoke it, and make a new one.
+
+# backend/tests: a key the test generates itself (the scanner reads the class name as a value)
+f4dd191cdbfad1b4a2826172e0832eb25211d1a7:backend/tests/sdlc_helpers.py:generic-api-key:53
+f4dd191cdbfad1b4a2826172e0832eb25211d1a7:backend/tests/sdlc_helpers.py:generic-api-key:83
+# backend/tests: values that prove Aegis masks or never shows a secret
+8cbcb6d4eef98ba3ff4293807d34c5a9dab2ccbc:backend/tests/test_auth_and_redaction.py:generic-api-key:22
+1956def1c4460c8d4d8df924875dc5cb703b0b43:backend/tests/test_auth_and_redaction.py:generic-api-key:26
+e9b580e49723848670fb96234889906fb7b684b0:backend/tests/test_llm_gateway.py:jwt:42
+f4dd191cdbfad1b4a2826172e0832eb25211d1a7:backend/tests/test_sdlc_llm.py:jwt:47
+2a6f05ad8f24049570e8b5970b26f10a66a882a4:backend/tests/test_notification_messages.py:generic-api-key:413
+2a6f05ad8f24049570e8b5970b26f10a66a882a4:backend/tests/test_notification_messages.py:generic-api-key:489
+2a6f05ad8f24049570e8b5970b26f10a66a882a4:backend/tests/test_notification_messages.py:generic-api-key:509
+eeab2bb54488aab75183316362a0d4b9bc96ba8e:backend/tests/test_signal_redaction.py:generic-api-key:14
+# backend/tests, on feature/rbac-v3: the example key published in RFC 6238 (authenticator codes)
+bd51a9320d62272c2888cb30827cfc365a9253ca:backend/tests/test_sign_on.py:generic-api-key:559
+# services/kb/tests: values that prove the knowledge base removes or never shows a secret (1956def1 is an older copy)
+64617ee756b6d1ca4934bcb6f1ece1d76233fdd6:services/kb/tests/integration/test_search_engine_stores.py:generic-api-key:806
+dd43ee9e46c498ca5eba9e15cd138c4a16441a7b:services/kb/tests/unit/test_breaker_probe.py:generic-api-key:162
+64617ee756b6d1ca4934bcb6f1ece1d76233fdd6:services/kb/tests/unit/test_cloud_providers.py:generic-api-key:51
+64617ee756b6d1ca4934bcb6f1ece1d76233fdd6:services/kb/tests/unit/test_embedder_providers.py:generic-api-key:34
+64617ee756b6d1ca4934bcb6f1ece1d76233fdd6:services/kb/tests/unit/test_secret_scrubbing.py:generic-api-key:18
+ea4d84e4ac1d68757573aa8166c4e9e293f6d577:services/kb/tests/unit/test_pipeline.py:generic-api-key:191
+ea4d84e4ac1d68757573aa8166c4e9e293f6d577:services/kb/tests/unit/test_pipeline.py:private-key:249
+ea4d84e4ac1d68757573aa8166c4e9e293f6d577:services/kb/tests/unit/test_redaction.py:generic-api-key:62
+ea4d84e4ac1d68757573aa8166c4e9e293f6d577:services/kb/tests/unit/test_redaction.py:generic-api-key:64
+ea4d84e4ac1d68757573aa8166c4e9e293f6d577:services/kb/tests/unit/test_redaction.py:private-key:85
+1956def1c4460c8d4d8df924875dc5cb703b0b43:services/kb/tests/unit/test_pipeline.py:generic-api-key:191
+1956def1c4460c8d4d8df924875dc5cb703b0b43:services/kb/tests/unit/test_pipeline.py:private-key:249
+1956def1c4460c8d4d8df924875dc5cb703b0b43:services/kb/tests/unit/test_redaction.py:generic-api-key:62
+1956def1c4460c8d4d8df924875dc5cb703b0b43:services/kb/tests/unit/test_redaction.py:generic-api-key:64
+1956def1c4460c8d4d8df924875dc5cb703b0b43:services/kb/tests/unit/test_redaction.py:private-key:85
+# sdk: the redaction library's own test lines, and the name of a vault entry (63a54094 is the squashed copy)
+364bd877203be49ab3cc6ab0e1a6846127fe909b:sdk/redaction/tests/test_corpus.py:generic-api-key:18
+364bd877203be49ab3cc6ab0e1a6846127fe909b:sdk/redaction/tests/test_corpus.py:generic-api-key:50
+364bd877203be49ab3cc6ab0e1a6846127fe909b:sdk/redaction/tests/test_corpus.py:generic-api-key:51
+86b8bfde3f6d51a890e9dc730cc869700c3394d1:sdk/redaction/tests/test_corpus.py:generic-api-key:58
+86b8bfde3f6d51a890e9dc730cc869700c3394d1:sdk/redaction/tests/test_corpus.py:generic-api-key:59
+86b8bfde3f6d51a890e9dc730cc869700c3394d1:sdk/redaction/tests/test_corpus.py:generic-api-key:60
+86b8bfde3f6d51a890e9dc730cc869700c3394d1:sdk/redaction/tests/test_corpus.py:generic-api-key:88
+364bd877203be49ab3cc6ab0e1a6846127fe909b:sdk/redaction/tests/test_corpus.py:jwt:24
+364bd877203be49ab3cc6ab0e1a6846127fe909b:sdk/redaction/tests/test_corpus.py:jwt:28
+3e8ccc6103c908dc1b7574c5ee00ec0cb96c53ee:sdk/redaction/tests/test_secret_formats.py:generic-api-key:16
+3e8ccc6103c908dc1b7574c5ee00ec0cb96c53ee:sdk/redaction/tests/test_secret_formats.py:generic-api-key:20
+3e8ccc6103c908dc1b7574c5ee00ec0cb96c53ee:sdk/redaction/tests/test_secret_formats.py:private-key:85
+3e8ccc6103c908dc1b7574c5ee00ec0cb96c53ee:sdk/redaction/tests/test_secret_formats.py:private-key:91
+3e8ccc6103c908dc1b7574c5ee00ec0cb96c53ee:sdk/redaction/tests/test_secret_formats.py:jwt:107
+3e8ccc6103c908dc1b7574c5ee00ec0cb96c53ee:sdk/redaction/tests/test_secret_formats.py:generic-api-key:128
+3e8ccc6103c908dc1b7574c5ee00ec0cb96c53ee:sdk/redaction/tests/test_secret_formats.py:generic-api-key:133
+3e8ccc6103c908dc1b7574c5ee00ec0cb96c53ee:sdk/redaction/tests/test_secret_formats.py:generic-api-key:143
+63a540945c704b1506c9c486e92f15c3e9c7a447:sdk/redaction/tests/test_secret_formats.py:generic-api-key:16
+63a540945c704b1506c9c486e92f15c3e9c7a447:sdk/redaction/tests/test_secret_formats.py:generic-api-key:20
+63a540945c704b1506c9c486e92f15c3e9c7a447:sdk/redaction/tests/test_secret_formats.py:private-key:85
+63a540945c704b1506c9c486e92f15c3e9c7a447:sdk/redaction/tests/test_secret_formats.py:private-key:91
+63a540945c704b1506c9c486e92f15c3e9c7a447:sdk/redaction/tests/test_secret_formats.py:jwt:107
+63a540945c704b1506c9c486e92f15c3e9c7a447:sdk/redaction/tests/test_secret_formats.py:generic-api-key:128
+63a540945c704b1506c9c486e92f15c3e9c7a447:sdk/redaction/tests/test_secret_formats.py:generic-api-key:133
+63a540945c704b1506c9c486e92f15c3e9c7a447:sdk/redaction/tests/test_secret_formats.py:generic-api-key:143
+b027ae75eb422a32aa5fa4a669cca9c2888d7a0e:sdk/vault-start/tests/test_vault_start.py:generic-api-key:87
+63a540945c704b1506c9c486e92f15c3e9c7a447:sdk/vault-start/tests/test_vault_start.py:generic-api-key:87
+# docker sample app, and its old location: the start-up lines that prove Loki gets them masked
+b95ca61fb384c8faaf72c2e172ca3f5e53168a66:deploy/observability/sample-app/app.py:generic-api-key:117
+b95ca61fb384c8faaf72c2e172ca3f5e53168a66:deploy/observability/sample-app/app.py:jwt:124
+1956def1c4460c8d4d8df924875dc5cb703b0b43:docker/observability/sample-app/app.py:generic-api-key:117
+42159b20eac2f5b7a135a0c145ff1c8930b07eff:docker/observability/sample-app/app.py:generic-api-key:117
+1956def1c4460c8d4d8df924875dc5cb703b0b43:docker/observability/sample-app/app.py:jwt:124
+42159b20eac2f5b7a135a0c145ff1c8930b07eff:docker/observability/sample-app/app.py:jwt:124
+# mocks (removed): a key the test generates itself
+1956def1c4460c8d4d8df924875dc5cb703b0b43:mocks/ritesync-actions/test_mock.py:generic-api-key:52
+37bf8dca1e5c370dc6e39e4f01345f0020f4c9a4:mocks/ritesync-actions/test_mock.py:generic-api-key:52
+# project-management and services/sdlc (removed): the SDLC service's red-team and masking tests, all made-up values
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/findings.json:stripe-access-token:496
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-1.py:private-key:11
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-1.py:npm-access-token:17
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-1.py:pypi-upload-token:19
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-1.py:sendgrid-api-token:21
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-1.py:slack-webhook-url:23
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-1.py:generic-api-key:27
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-1.py:generic-api-key:29
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-1.py:generic-api-key:33
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-2.py:generic-api-key:8
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-2.py:private-key:17
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-3.py:generic-api-key:8
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-3.py:private-key:11
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-5.py:stripe-access-token:14
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:project-management/sdlc-service/redteam-2026-11-03/repros/secrets-config-5.py:stripe-access-token:56
+ace7da8c8d1ce4c763400c1a7f4fe7892abc032c:services/sdlc/tests/redteam/repros/secrets-config-1.py:private-key:13
+ace7da8c8d1ce4c763400c1a7f4fe7892abc032c:services/sdlc/tests/redteam/repros/secrets-config-1.py:generic-api-key:29
+ace7da8c8d1ce4c763400c1a7f4fe7892abc032c:services/sdlc/tests/redteam/repros/secrets-config-1.py:generic-api-key:31
+ace7da8c8d1ce4c763400c1a7f4fe7892abc032c:services/sdlc/tests/redteam/repros/secrets-config-1.py:generic-api-key:35
+ace7da8c8d1ce4c763400c1a7f4fe7892abc032c:services/sdlc/tests/redteam/repros/secrets-config-2.py:generic-api-key:8
+ace7da8c8d1ce4c763400c1a7f4fe7892abc032c:services/sdlc/tests/redteam/repros/secrets-config-2.py:private-key:17
+ace7da8c8d1ce4c763400c1a7f4fe7892abc032c:services/sdlc/tests/redteam/repros/secrets-config-3.py:generic-api-key:8
+ace7da8c8d1ce4c763400c1a7f4fe7892abc032c:services/sdlc/tests/redteam/repros/secrets-config-3.py:private-key:11
+ace7da8c8d1ce4c763400c1a7f4fe7892abc032c:services/sdlc/tests/workspace/test_hardening.py:generic-api-key:18
+ace7da8c8d1ce4c763400c1a7f4fe7892abc032c:services/sdlc/tests/workspace/test_hardening.py:private-key:22
+ace7da8c8d1ce4c763400c1a7f4fe7892abc032c:services/sdlc/tests/workspace/test_hardening.py:generic-api-key:217
+ace7da8c8d1ce4c763400c1a7f4fe7892abc032c:services/sdlc/tests/workspace/test_hardening.py:generic-api-key:219
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:services/sdlc/tests/workspace/test_policy.py:private-key:374
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:services/sdlc/tests/workspace/test_policy.py:jwt:375
+bc3e22492bdab3b339ed7abfe2da3b96be7e2f27:services/sdlc/tests/workspace/test_policy.py:generic-api-key:379

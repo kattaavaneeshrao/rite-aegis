@@ -1,0 +1,44 @@
+{
+  "action_plan": [
+    {
+      "code": "A06",
+      "parameters": {
+        "table": "{entity}"
+      }
+    },
+    {
+      "code": "A03",
+      "parameters": {
+        "table": "{entity}"
+      }
+    }
+  ],
+  "attributes": {
+    "allowed_tiers": "approve",
+    "implemented": true
+  },
+  "component": "Loader (MSSQL)",
+  "description": "The MSSQL target rejected the insert with \"Incorrect syntax near ','\": the table has no primary key or ORDER_BY, so the generated statement is incomplete.",
+  "detection": {
+    "enabled": true,
+    "entity": "entity_id",
+    "grouping_window_seconds": 900,
+    "match": {
+      "level": [
+        "error"
+      ],
+      "message_regex": "(?i)Insert Into Target Instance:? Incorrect syntax near ','"
+    },
+    "threshold": {
+      "count": 1,
+      "within_seconds": 60
+    }
+  },
+  "item_id": "F19",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Runbook R5",
+  "tier": "approve",
+  "title": "\"Incorrect syntax near ','\" on insert",
+  "usual_fix": "Set ORDER_BY to the table's primary key (or FULLREFRESH if there is none) and run an initial load (runbook R5, with approval)."
+}

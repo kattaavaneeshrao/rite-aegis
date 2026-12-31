@@ -1,0 +1,37 @@
+{
+  "action": {
+    "code": "A04",
+    "parameters": {
+      "max_rewind_hours": "48",
+      "table": "{entity}"
+    }
+  },
+  "attributes": {
+    "allowed_tiers": "approve",
+    "implemented": true
+  },
+  "component": "Loader",
+  "description": "The target rejected rows with duplicate primary keys.",
+  "detection": {
+    "enabled": true,
+    "entity": "entity_id",
+    "grouping_window_seconds": 900,
+    "match": {
+      "level": [
+        "error"
+      ],
+      "message_regex": "(?is)^(?!.*\\bROW_?ID\\b).*?The following tables have duplicates:?(?:\\s*(?P<entity_id>[A-Za-z0-9_$#]+))?"
+    },
+    "threshold": {
+      "count": 1,
+      "within_seconds": 60
+    }
+  },
+  "item_id": "F20",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Runbook R6",
+  "tier": "approve",
+  "title": "Duplicates by primary key",
+  "usual_fix": "Rewind the watermark to just before the failed batch (the last good watermark minus a safety margin) and let the next load repair the rows (runbook R6, with approval). If that fails, the next try goes further back, up to 2 days."
+}

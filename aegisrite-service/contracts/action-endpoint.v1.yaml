@@ -1,0 +1,232 @@
+openapi: 3.1.0
+info:
+  title: Aegis product action endpoint
+  version: 1.0.0
+  summary: What a product implements so Aegis can run its allow-listed actions.
+  description: |
+    Every product that lets Aegis run remediations implements these three operations
+    (TRD 15.5). Aegis calls them from its executor only, under the remediation agent's
+    identity, and only after the decision gate has said RUN twice: when the action was
+    proposed and again immediately before the call.
+
+    **Authorisation.** Every call carries a single-use JSON Web Token signed by Aegis with
+    Ed25519 (`alg: EdDSA`). The product must:
+    - verify the signature against Aegis's published key set (JWKS), choosing the key by `kid`;
+    - check `aud` is the product, `act` is the action in the path and `exp` hasn't passed;
+    - accept each `jti` once only and store it at least until `exp`, refusing replays;
+    - enforce its own limits as well; Aegis's limits are not a substitute.
+
+    Token claims:
+
+    | Claim | Meaning |
+    |---|---|
+    | `iss` | `aegis` |
+    | `aud` | Product key, e.g. `RITESYNC` |
+    | `act` | Action code, e.g. `A01`; must equal `{action_id}` |
+    | `inc` | Aegis incident id the action is for |
+    | `env` | Environment key, e.g. `STALLION_PROD` |
+    | `entity` | The entity acted on, e.g. a table name |
+    | `approval_id` | Present when a person approved the action |
+    | `jti` | Unique token id; single use |
+    | `iat`, `exp` | Issued at; expires 60 seconds later |
+
+    **Idempotency.** `Idempotency-Key` identifies one attempt of one action for one incident.
+    A repeated request with the same key must return the same execution and must never run
+    the action twice (TRD 6.9).
+
+    Version 1. Breaking changes need a new version and fail Aegis's contract tests.
+servers:
+  - url: https://{product-backend}
+    description: The product's own backend (RiteSync - Backend API, port 9098)
+    variables:
+      product-backend:
+        default: ritesync-backend:9098
+security:
+  - aegisActionToken: []
+paths:
+  /aegis/actions/{action_id}:
+    post:
+      operationId: runAction
+      summary: Start an action
+      description: |
+        Starts the action asynchronously and returns at once. The product re-checks the
+        action's precondition itself before running it. With `dry_run: true` the product
+        validates everything and reports what it would do, but changes nothing.
+      parameters:
+        - $ref: "#/components/parameters/ActionId"
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: One attempt of one action for one incident, e.g. `action:<incident>:1`.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ActionRequest"
+            example:
+              parameters:
+                table: STG_O2C_ORDERS
+                window: 2026-10-08T09:00Z/13:00Z
+              dry_run: false
+      responses:
+        "202":
+          description: Started, or the same execution again for a repeated Idempotency-Key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecutionAccepted"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "401":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "404":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        "429":
+          $ref: "#/components/responses/Problem"
+  /aegis/actions/executions/{execution_id}:
+    get:
+      operationId: getExecution
+      summary: Report how an execution went
+      description: Aegis polls this until the status is `succeeded` or `failed`, then verifies.
+      parameters:
+        - name: execution_id
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "200":
+          description: Current status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecutionStatus"
+        "401":
+          $ref: "#/components/responses/Problem"
+        "404":
+          $ref: "#/components/responses/Problem"
+  /aegis/actions/{action_id}/precondition:
+    get:
+      operationId: checkPrecondition
+      summary: Check the action's precondition now
+      description: |
+        Aegis checks this immediately before running an action (BR-APR-04). The action's
+        parameters are passed as query parameters with the same names.
+      parameters:
+        - $ref: "#/components/parameters/ActionId"
+        - name: params
+          in: query
+          required: false
+          style: form
+          explode: true
+          description: The action's parameters, one query parameter each, e.g. `?table=STG_AR`.
+          schema:
+            type: object
+            additionalProperties:
+              type: string
+      responses:
+        "200":
+          description: Whether the precondition holds now.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PreconditionResult"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "401":
+          $ref: "#/components/responses/Problem"
+        "404":
+          $ref: "#/components/responses/Problem"
+components:
+  securitySchemes:
+    aegisActionToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT (EdDSA, single use, 60 s)
+  parameters:
+    ActionId:
+      name: action_id
+      in: path
+      required: true
+      description: Action code from the product's action catalog, e.g. `A01`.
+      schema:
+        type: string
+        pattern: "^A[0-9]{2,3}$"
+  responses:
+    Problem:
+      description: |
+        RFC 9457 problem details. Codes include `invalid_token`, `token_replayed`,
+        `wrong_audience`, `unknown_action`, `invalid_parameters`, `precondition_failed`,
+        `idempotency_conflict` and `rate_limited`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+  schemas:
+    ActionRequest:
+      type: object
+      additionalProperties: false
+      required: [parameters]
+      properties:
+        parameters:
+          type: object
+          description: Validated against the action's `parameters_schema` in its pack.
+        dry_run:
+          type: boolean
+          default: false
+    ExecutionAccepted:
+      type: object
+      additionalProperties: false
+      required: [execution_id, status]
+      properties:
+        execution_id:
+          type: string
+        status:
+          const: running
+    ExecutionStatus:
+      type: object
+      additionalProperties: false
+      required: [execution_id, status]
+      properties:
+        execution_id:
+          type: string
+        status:
+          enum: [running, succeeded, failed]
+        detail:
+          description: Product-specific detail; logged by Aegis with sensitive values redacted.
+          type: [object, string, "null"]
+    PreconditionResult:
+      type: object
+      additionalProperties: false
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        reason:
+          type: [string, "null"]
+    Problem:
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        code:
+          type: string

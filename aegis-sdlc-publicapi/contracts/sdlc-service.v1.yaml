@@ -1,0 +1,2972 @@
+openapi: 3.1.0
+info:
+  title: Aegis SDLC service
+  version: 1.0.0
+  summary: Turns a code fix a person approved in Aegis into a tested pull request.
+  description: |
+    The contract between a client product (Aegis) and the SDLC service, in both directions:
+    requests the client sends to the service, signed events the service sends to the client's
+    webhook, and the endpoints the service calls on Aegis: the approval check, the work context
+    of an incident, and the model gateway.
+
+    **Tokens, both ways.** Every call carries `Authorization: Bearer <JWS>`, a compact JSON Web
+    Token signed with Ed25519 (`alg: EdDSA`, the `kid` header names the key). Each side publishes
+    its public keys at `/.well-known/jwks.json`. Claims:
+
+    | Claim | Meaning |
+    |---|---|
+    | `iss` | The sender: the client's id (`aegis`) or the service id (`aegis-sdlc`) |
+    | `aud` | The receiver: the service id, the client id, or `aegis` for the approval check |
+    | `iat`, `exp` | Issued at, and expiry at most 60 seconds later |
+    | `jti` | Single use. The receiver stores it until `exp` plus the clock skew and refuses a repeat |
+    | `bh` | Base64url (no padding) SHA-256 of the exact request body; of the empty string when there is no body |
+
+    The receiver rejects a token whose `bh` does not match the bytes it received. Event tokens
+    use the `event_id` as `jti`, so a retried delivery carries the same `jti`: dedupe on `event_id`.
+
+    **Through the Public API gateway.** Clients reach the service through the gateway, which checks
+    the caller's token and calls on with its own (`iss` `public-api`). So a client's tokens have
+    `aud` `public-api`, and the events and calls a client receives have `iss` `public-api` and are
+    checked against the gateway's key set; an event keeps its `jti`. Where this contract names
+    `aegis-sdlc`, it describes the service itself, which is how the gateway calls it. A token may
+    also carry `htm` and `htu`, the method and the path (no query) of its request: when present they
+    must match (`wrong_request`), and the gateway will require them later (`unbound`).
+
+    **How a receiver checks a token.** The header `alg` must be exactly `EdDSA`: `none`, the HMAC
+    algorithms and anything else are refused before any key is looked at. The key is the one in
+    the sender's JWKS with the header's `kid` (never a key, `jku` or `x5u` carried by the token).
+    `iat` may be at most the clock skew (30 s) in the future, `exp` at most the skew in the past,
+    and `exp - iat` at most 60 s. `aud` is the receiver's id, as a string. The body is read up to
+    a size limit; a larger body is refused (413 `body_too_large`) before anything is checked.
+
+    **Aegis as receiver.** The service signs with `iss` `aegis-sdlc` and `aud` `aegis`. Aegis
+    answers the 401 codes below, except that `unknown_client` is `wrong_issuer` (it has one
+    issuer). When Aegis cannot decide because the service's key set cannot be fetched, or the
+    store of used `jti`s is down, it answers **503** `jwks_unavailable` or
+    `store_unavailable` instead of 401: retry with a new token.
+
+    **Errors.** Every JSON response except the key set uses the envelope
+    `{"success": bool, "data": ..., "error": {"code", "message", "details"}}`. Authentication
+    failures are 401 with the failed check as `code`: `malformed`, `bad_alg`, `unknown_kid`,
+    `bad_signature`, `wrong_issuer`, `wrong_audience`, `expired`, `not_yet_valid`,
+    `lifetime_too_long`, `body_mismatch`, `unknown_client`, `jwks_unavailable`, `replayed`.
+
+    **Idempotency.** `POST /v1/work-items` needs an `Idempotency-Key`. The same key with the same
+    body returns the stored work item (200); the same key with another body is 409.
+
+    **Events.** Each state change is an event, delivered at least once and in order for one work
+    item, retried with backoff until the webhook answers 2xx. Events can also be pulled.
+
+    **Rejection reasons.** A work item that fails intake becomes `REJECTED` and a `rejected` event
+    carries `data.reason` and `data.detail`. Checks run in this order and the first failure wins:
+
+    | `reason` | Meaning |
+    |---|---|
+    | `approver_is_requester` | The approver and the requester are the same person |
+    | `repository_not_allowed` | The repository is not registered and allowed for this client, or it is registered on another code host than the request's `host` |
+    | `daily_limit_reached` | The service's daily limit of work items is used up |
+    | `open_pr_limit_reached` | The repository already has its limit of open work items |
+    | `approval_not_recorded` | Aegis says the approval is not in its ledger, or it is another person's or incident's |
+    | `approval_mismatch` | The approval exists but was given for another change: the repository, base branch, plan, diagnosis, environment or acceptance check differs from what Aegis recorded |
+    | `approval_unverifiable` | Aegis could not be reached after the retries |
+
+    **Events and their `data`.** `data` depends on `type`; each shape is a schema below.
+
+    | `type` | `data` schema | When |
+    |---|---|---|
+    | `accepted` | `AcceptedData` | Intake passed; Pre QA starts when a work slot is free |
+    | `rejected` | `RejectedData` | Intake failed (see the reasons above) |
+    | `needs_info` | `NeedsInfoData` | A stage needs an answer: answer with `POST .../answers`. Repeated with `reminder: true` while unanswered |
+    | `not_reproducible` | `NotReproducibleData` | The problem could not be reproduced; the item ends as `NOT_REPRODUCIBLE` |
+    | `environment_issue` | `EnvironmentIssueData` | Pre QA reproduced the problem, but the environment is at fault; the item waits for a person, who confirms the fix with `POST .../environment-resolved`. `reproduced_on` says where it was reproduced (`deployed`, `sandbox (app down)`, `code (app down, not runnable)`); when the deployed app did not answer at all, `app_down` holds `probe`, `deployed_commit`, `commit_source`, `started_in_sandbox`, `sandbox_result` and `likely_causes` |
+    | `pr_opened` | `PrOpenedData` | The pull request exists (once per work item) |
+    | `done` | `DoneData` | CI is green on the pull request; a person reviews and merges on GitHub |
+    | `rework` | `ReworkData` | The item goes back to coding (`cause`: `test_failures`, `scanner_blockers`, `review_blockers`, `ci_red`, `changes_requested`); at most 3 rounds |
+    | `merged` | `MergedData` | The pull request was merged; the deployment check follows |
+    | `deployed` | `DeployedData` | The deployment check found that the app runs the merged commit |
+    | `post_qa_failed` | `PostQaFailedData` | Post QA did not verify the deployed app; the item is planned again (`round`) |
+    | `resolved` | `ResolvedData` | Post QA verified the deployed app; the item is resolved. Carries `error_signature`, `merge_sha`, `deployed_at` and `pr_url` for the 7-day watch |
+    | `closed` | `ClosedData` | The item ended without a merge: a person closed the pull request (`closed_by`), or confirmed the environment is fixed after `environment_issue` (`reason` `environment_resolved`, `by`) |
+    | `failed` | `FailedData` | The item ended without a pull request to merge |
+    | `revert_opened` | `RevertOpenedData` | A person asked to revert the merged fix with `POST .../revert` and the revert pull request is open on the code host; the service never merges it |
+    | `step` | `StepData` | A stage's agent loop took a step (progress for the console; at most one line each, no prompts, replies, tool arguments or output). Not a lifecycle change: a receiver stores it and changes nothing else |
+
+    `failed.data.reason` is one of `rounds_exhausted` (the 3-round rework budget is spent),
+    `stage_failed`, `stage_error` (a stage failed twice), `cancelled`, `no_answer` (a question
+    stayed unanswered past the limit), `ci_timeout` (no CI result in time), `deploy_not_confirmed`
+    (the deployment check gave up; `detail` says why: no app profile, CI red, the app does not show the
+    merged commit in time), `post_qa_retry_exhausted` (Post QA failed again after its one retry).
+
+    **Work slots and stops.** At most a few items are worked on at once; an accepted item waits
+    for a slot (`next_status` shows where it will go). An operator can stop all work or one
+    client's work: nothing new starts, work in progress finishes, and the item waits at its next
+    step until work resumes. Requests keep being accepted and recorded while stopped.
+
+    Version 1. Breaking changes need a new version.
+servers:
+  - url: https://{sdlc-service}
+    description: The SDLC service
+    variables:
+      sdlc-service:
+        default: aegis-sdlc:8000
+security:
+  - clientToken: []
+paths:
+  /v1/work-items:
+    post:
+      operationId: createWorkItem
+      summary: Submit an approved code fix
+      description: |
+        Stores the request as `RECEIVED` and answers at once. The intake checks run afterwards;
+        the result arrives as an `accepted` or `rejected` event.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WorkItemRequest"
+      responses:
+        "202":
+          description: Stored; intake is running.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemEnvelope"
+        "200":
+          description: The same request (same key and body) was already received; the stored item.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: The Idempotency-Key was used with a different request (`idempotency_conflict`), or the approval already started another work item (`approval_already_used`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/Error"
+  /v1/work-items/{work_item_id}:
+    get:
+      operationId: getWorkItem
+      summary: Read one of your work items
+      parameters:
+        - $ref: "#/components/parameters/WorkItemId"
+      responses:
+        "200":
+          description: The work item.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          description: No such work item, or it belongs to another client (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  /v1/work-items/{work_item_id}/events:
+    get:
+      operationId: listWorkItemEvents
+      summary: Events of one work item, oldest first
+      parameters:
+        - $ref: "#/components/parameters/WorkItemId"
+      responses:
+        "200":
+          description: The events.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EventListEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /v1/work-items/{work_item_id}/answers:
+    post:
+      operationId: answerQuestion
+      summary: Answer the question of a work item in NEEDS_INFO
+      description: |
+        Recorded at once; the stage that asked resumes in the same round when a work slot is free.
+      parameters:
+        - $ref: "#/components/parameters/WorkItemId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnswerRequest"
+      responses:
+        "202":
+          description: Recorded. The item still shows `NEEDS_INFO` with `next_status` set until the stage restarts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: |
+            `no_open_question`: the item is not waiting for an answer (a second answer to the same
+            question gets this too). `question_mismatch`: `question_id` is not the open question.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/Error"
+  /v1/work-items/{work_item_id}/cancel:
+    post:
+      operationId: cancelWorkItem
+      summary: Cancel a work item
+      description: |
+        Ends the item as `CANCELLED` and sends a `failed` event with `reason` `cancelled`. A stage
+        that is running stops mattering: its late result is ignored.
+      parameters:
+        - $ref: "#/components/parameters/WorkItemId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CancelRequest"
+      responses:
+        "202":
+          description: Cancelled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemEnvelope"
+        "200":
+          description: The item was already cancelled; nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: The item already ended another way (`already_finished`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/Error"
+  /v1/work-items/{work_item_id}/changes-requested:
+    post:
+      operationId: requestChanges
+      summary: Ask for changes to the pull request of a DONE work item
+      description: |
+        Sends the item back to coding with the comments, in the next round (`rework` event with
+        `cause` `changes_requested`). After the third round the item ends as `failed` with
+        `rounds_exhausted`.
+      parameters:
+        - $ref: "#/components/parameters/WorkItemId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangesRequestedRequest"
+      responses:
+        "202":
+          description: Recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: >-
+            The item is not `DONE` (or was already sent back) (`not_done`), or its repository is no longer allowed
+            (`repository_not_allowed`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/Error"
+  /v1/work-items/{work_item_id}/environment-resolved:
+    post:
+      operationId: confirmEnvironmentResolved
+      summary: Confirm the environment of a work item is fixed
+      description: |
+        For an item in `ENVIRONMENT_ISSUE`: Pre QA found the environment at fault, and a person has fixed it.
+        The item ends as `CLOSED` with `reason` `environment_resolved`, and the `closed` event carries the same
+        `reason`. Any other status answers 409.
+      parameters:
+        - $ref: "#/components/parameters/WorkItemId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EnvironmentResolvedRequest"
+      responses:
+        "202":
+          description: Confirmed; the item is closed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: The item is not waiting on its environment (`not_environment_issue`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/Error"
+  /v1/work-items/{work_item_id}/revert:
+    post:
+      operationId: revertWorkItem
+      summary: Open a revert pull request for the merged fix of a work item
+      description: |
+        For an item whose pull request was merged: `MERGED`, `DEPLOYING`, `POST_QA`, `RESOLVED`, or `FAILED` after a
+        merge. The service asks the repository's code host to revert the merge: a branch and a pull request that undoes
+        it, opened on the host (GitHub, GitLab and Azure DevOps; Bitbucket Cloud has no revert API). Nothing is merged
+        here: a person reviews and merges the revert pull request on the host. The item keeps its status; the revert is
+        recorded in `summary.revert` (`pr_url`, `pr_number`, `by`, `reason`, `opened_at`) and announced with a
+        `revert_opened` event. An item is reverted once.
+      parameters:
+        - $ref: "#/components/parameters/WorkItemId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevertRequest"
+      responses:
+        "202":
+          description: The revert pull request is open.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: >-
+            The item was not merged (`not_merged`), a revert is already open (`revert_already_opened`), or its repository is
+            no longer allowed (`repository_not_allowed`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          description: >-
+            The request is not valid, or the code host cannot revert this change: `revert_not_supported` (the host has
+            no revert, or the revert conflicts with later changes), `revert_branch_exists`, `provider_not_configured`,
+            `token_not_configured`, `token_invalid`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "502":
+          description: The code host failed (`code_host_error`); try again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  /v1/work-items/{work_item_id}/steps:
+    get:
+      operationId: listWorkItemSteps
+      summary: The decisions taken for a work item, oldest first
+      description: The item's entries of the tamper-evident step log.
+      parameters:
+        - $ref: "#/components/parameters/WorkItemId"
+        - name: after
+          in: query
+          required: false
+          description: Return only steps with an id greater than this.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        "200":
+          description: The steps.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StepListEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+  /v1/work-items/{work_item_id}/screenshots:
+    get:
+      operationId: listWorkItemScreenshots
+      summary: The pages the tester screenshotted from base and from the change, oldest first
+      description: |
+        When the repository has a preview profile and the tester passes a change, it starts the app built from base
+        and from the change inside the sandbox and screenshots each configured page. One entry per page and side;
+        `error` says why a page has no image (the app did not start, the page failed). Evidence for people: the
+        screenshots never change the tester's verdict. Empty when the repository has no preview profile.
+      parameters:
+        - $ref: "#/components/parameters/WorkItemId"
+      responses:
+        "200":
+          description: The screenshots, without their images.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScreenshotListEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+  /v1/work-items/{work_item_id}/screenshots/{screenshot_id}:
+    get:
+      operationId: getWorkItemScreenshot
+      summary: The PNG of one screenshot
+      parameters:
+        - $ref: "#/components/parameters/WorkItemId"
+        - name: screenshot_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The image.
+          content:
+            image/png:
+              schema:
+                type: string
+                contentMediaType: image/png
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          description: No such work item or screenshot, or no image was taken for it.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/Error"
+  /v1/work-items/{work_item_id}/questions:
+    get:
+      operationId: listWorkItemQuestions
+      summary: Every question asked for a work item, with its answer
+      parameters:
+        - $ref: "#/components/parameters/WorkItemId"
+      responses:
+        "200":
+          description: The questions, oldest first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuestionListEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /v1/repositories/register:
+    post:
+      operationId: registerRepository
+      summary: Register a code repository, and the app of one environment of it
+      description: |
+        For the calling client (never another's). An idempotent upsert of what `aegis-sdlc repo add`, `repo set-source`
+        and `repo set-app` do: the repository (code host and, for GitLab, Azure DevOps and Bitbucket, the host URL; the
+        base branch), where its workspaces are filled from (an https URL derived from the host: `github.com/<owner>/<name>`,
+        the `host_url` or `gitlab.com` for GitLab, `bitbucket.org/<owner>/<name>`, `dev.azure.com/<org>/<project>/_git/<name>`),
+        and the app profile of `environment`. A repository can have one app profile per environment; the profile set
+        with `aegis-sdlc repo set-app` (without `--environment`) is the default, used by a work item that names no
+        environment or one without a profile. `app.url` null removes the environment's profile. A repository that was
+        stopped is allowed again. The validation is the CLI's: the owner and name must suit the host, an app URL must be
+        http(s) without a username or password, `host_url` is only for gitlab, bitbucket and azure.
+
+        `host_url` must be `https://gitlab.com`, `https://dev.azure.com` or a self-managed host the service's operator
+        allowed; any other host is refused, as it would get the service's token. An app URL whose host is (or resolves
+        to) a loopback, link-local or cloud metadata address, or a private address outside the networks the operator
+        allowed, is refused; a name that does not resolve yet is accepted and checked again at every request.
+        `app.allow_writes` true is refused: writes to the app are the operator's grant, kept while the app's scheme and
+        host stay the same.
+
+        `checks` holds what the code host said, by check name (`access`, `base_branch`, `base_protected`, `ci_visible`;
+        each `{ok, detail}`), as `/v1/repositories/check` does. A failed check does not undo the registration.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRepositoryRequest"
+      responses:
+        "200":
+          description: The repository is registered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegisterRepositoryEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: The repository was being registered at the same moment (`conflict`; try again), or another client has registered it (`repository_owned_by_another_client`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/Error"
+  /v1/repositories/check:
+    post:
+      operationId: checkRepository
+      summary: Check that the service can work on a repository
+      description: |
+        Registers nothing. Checks, in plain words, that the service can reach the repository (GitHub: the Aegis GitHub
+        App is installed and can make a one-repository token; GitLab, Bitbucket Cloud, Azure DevOps: the service's token
+        sees it), that the base branch exists, that it is protected (so the token cannot merge into it), and that CI
+        results can be read on its latest commit. The checks are `access`, `base_branch`, `base_protected` and
+        `ci_visible`; when `access` fails it is the only one returned. `ok` is true when every check passed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CheckRepositoryRequest"
+      responses:
+        "200":
+          description: The checks and their result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckRepositoryEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Another client has registered this repository (`repository_owned_by_another_client`); nothing is checked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/Error"
+  /v1/repositories/remove:
+    post:
+      operationId: removeRepository
+      summary: Remove an environment's app profile, or stop allowing a repository
+      description: |
+        With `environment`, drops that environment's app profile (`removed` is false when it had none). Without it,
+        stops allowing the repository, like `aegis-sdlc repo disallow`; work items already accepted are not affected,
+        and registering it again allows it again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RemoveRepositoryRequest"
+      responses:
+        "200":
+          description: Done.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoveRepositoryEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          description: The caller has no such repository (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/Error"
+  /v1/events:
+    get:
+      operationId: listEvents
+      summary: Your event stream, oldest first
+      description: Pull events you missed. Pass the last `event_id` you processed as `after`.
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: Return only events after this event id.
+          schema:
+            type: string
+            pattern: "^[0-9A-HJKMNP-TV-Z]{26}$"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          description: The events.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EventListEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+  /.well-known/jwks.json:
+    get:
+      operationId: getJwks
+      summary: The service's public signing keys
+      description: Plain JWKS (RFC 7517), not in the envelope.
+      security: []
+      responses:
+        "200":
+          description: The key set.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Jwks"
+  /healthz:
+    get:
+      operationId: getHealth
+      summary: Liveness
+      security: []
+      responses:
+        "200":
+          description: The process is up.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusEnvelope"
+  /readyz:
+    get:
+      operationId: getReadiness
+      summary: Readiness (the database answers)
+      security: []
+      responses:
+        "200":
+          description: Ready.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusEnvelope"
+        "503":
+          description: Not ready (`not_ready`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  /api/v1/sdlc/approvals/{approval_id}:
+    servers:
+      - url: https://{aegis}
+        description: Aegis. To be built there in Phase 6; the service already calls it.
+        variables:
+          aegis:
+            default: aegis-backend:8000
+    get:
+      operationId: getApproval
+      summary: Confirm an approval (served by Aegis, called by the SDLC service)
+      description: |
+        The service asks whether a person approved the code fix. It counts as recorded only when
+        `recorded_in_ledger` is true and `approval_id`, `incident_id`, `approver` and `requester` match the work
+        item. The answer also says what was approved (`repository`, `base_branch`, `plan_id`, `diagnosis_id`,
+        `environment` and `acceptance_check_sha256`, the hex SHA-256 of the UTF-8 `acceptance_check` text, all from
+        the request stored when the person approved); the work item must match every one of them, or it is rejected
+        as `approval_mismatch`. An answer without these facts counts as unusable (retry, then `approval_unverifiable`).
+        404 means not recorded. A network error, timeout or 5xx makes the service retry;
+        after the last retry the work item is rejected as `approval_unverifiable`. The token has
+        `iss` `aegis-sdlc`, `aud` `aegis` and `bh` of the empty body.
+      security:
+        - serviceToken: []
+      parameters:
+        - name: approval_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The approval as Aegis recorded it.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalEnvelope"
+        "404":
+          description: No such approval.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  /api/v1/internal/llm/{agent}/complete:
+    servers:
+      - url: https://{aegis}
+        description: Aegis. Served by the Aegis backend; called by the SDLC service's model client.
+        variables:
+          aegis:
+            default: aegis-backend:8000
+    post:
+      operationId: completeWithAgentModel
+      summary: Ask the model linked to one of the service's agents (served by Aegis, called by the SDLC service)
+      description: |
+        One model call through Aegis's LLM gateway, so redaction, data quoting and screening, the
+        answer check, the circuit breaker and telemetry are shared with Aegis's own agents. The
+        model is the one an Admin linked to `agent` in the console; the service never sees its
+        address or key. The gateway has no native tool calling: ask for one structured action
+        per turn by passing `schema`.
+
+        **What is sent.** `messages` go in order. A part with a `label` is data read from
+        somewhere (a file, a log, a diff): the gateway quotes it inside an explicit boundary and
+        flags lines that read like instructions to a model (`flagged_lines` counts them); it is
+        never an instruction. Every part is redacted first. Data is cut, whole lines at a time,
+        to fit the model's input limit; instructions never are (413 `input_too_large`).
+
+        **What comes back.** With `schema` (a JSON Schema, draft 2020-12), `structured` holds a
+        value that matches it, after at most one repair attempt, and `content` is null. Without
+        it, `content` holds the model's text and `structured` is null. `model_alias` is the name
+        the model has in the Aegis console. Neither prompts nor answers are written to Aegis's
+        audit trail: each call leaves an agent run with digests, token counts and latency.
+
+        **Limits.** The call is limited to the smaller of `timeout_seconds` and the model's own
+        timeout. Each agent is limited to a number of calls a minute (429 with `Retry-After`).
+        `$ref` in `schema` may point only inside the schema. The token has `iss` `aegis-sdlc`,
+        `aud` `aegis` and `bh` of the request body.
+
+        **Errors.** 401 as in the introduction. 404 `unknown_agent`: not one of the four. 409
+        `agent_paused`: paused everywhere, or in the product and environment of `incident_id`.
+        413 `body_too_large` or `input_too_large`. 422 `invalid_request` (the body does not
+        match) or `invalid_schema` (`schema` is not a usable JSON Schema); `details.errors`
+        lists the places, never the values. 429 `rate_limited`. 502 `model_error` (the model
+        was unreachable, answered with an error or unreadably) or `invalid_output` (the answer
+        did not match `schema` after the repair). 503 `no_model` (no usable model is linked to
+        the agent), `model_down` (the model is taken as down for a while; `Retry-After`), or
+        the two in the introduction. 504 `model_timeout` or `no_time`. `details.reason` is the
+        gateway's own reason and `details.detail` a redacted, shortened explanation.
+      security:
+        - serviceToken: []
+      parameters:
+        - name: agent
+          in: path
+          required: true
+          description: The agent whose linked model is called.
+          schema:
+            $ref: "#/components/schemas/LlmAgent"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LlmCompleteRequest"
+      responses:
+        "200":
+          description: The model's answer.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LlmCompleteEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        "429":
+          description: Too many calls for this agent this minute (`rate_limited`).
+          headers:
+            Retry-After:
+              description: Seconds until the next window.
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "502":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/Error"
+        "504":
+          $ref: "#/components/responses/Error"
+  /api/v1/sdlc/work-context/{incident_id}:
+    servers:
+      - url: https://{aegis}
+        description: Aegis. Served by the Aegis backend; called by the SDLC service's intake.
+        variables:
+          aegis:
+            default: aegis-backend:8000
+    get:
+      operationId: getWorkContext
+      summary: Read what the planner needs about an incident (served by Aegis, called by the SDLC service)
+      description: |
+        Read-only. Everything a stage needs to work out the change: the incident, its evidence
+        lines, the diagnosis, and the plan Planning made, with the ids the work item carries
+        (`diagnosis.id`, `plan.id`, `approval.id`), so the service can check them against its
+        request. Evidence lines are redacted with Aegis's shared redaction library, cut to 1000
+        characters each, and at most 100 lines are sent (the latest). The service redacts and
+        screens them again on its side.
+
+        Served only for an incident that is in `AWAITING_CODE_FIX`, or that has an approved
+        code-fix approval; any other incident is 409 `not_awaiting_code_fix`. `incident_id` is
+        the incident's key or its UUID. The token has `iss` `aegis-sdlc`, `aud` `aegis` and `bh`
+        of the empty body.
+      security:
+        - serviceToken: []
+      parameters:
+        - name: incident_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9._:-]{1,64}$"
+      responses:
+        "200":
+          description: The work context.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkContextEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          description: No such incident (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "409":
+          description: The incident is not waiting for a code fix and has no approved code-fix approval (`not_awaiting_code_fix`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "503":
+          $ref: "#/components/responses/Error"
+  /v1/incidents/{incident_key}/audit-ledger:
+    get:
+      operationId: getIncidentAuditLedger
+      summary: The incident's entries of the tamper-evident audit ledger, oldest first
+      description: Only your own work items' entries. Pass `next_cursor` as `cursor` for the next page.
+      parameters:
+        - $ref: "#/components/parameters/IncidentKey"
+        - name: cursor
+          in: query
+          required: false
+          description: Return only entries with an id greater than this.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        "200":
+          description: A page of entries.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditLedgerEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+  /v1/incidents/{incident_key}/sub-ledger:
+    get:
+      operationId: getIncidentSubLedger
+      summary: The consolidated record of an incident
+      description: The record is the calling client's own, as two clients may use the same incident key and each sees only its own.
+      parameters:
+        - $ref: "#/components/parameters/IncidentKey"
+      responses:
+        "200":
+          description: The sub ledger.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubLedgerEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          description: "`incident_not_found`: no such incident, or it belongs to another client."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  /v1/incidents/{incident_key}/closure:
+    post:
+      operationId: closeIncident
+      summary: Close an incident or reopen it
+      description: Appends an `incident_closure` audit entry and sets the sub ledger status and its `closure`.
+      parameters:
+        - $ref: "#/components/parameters/IncidentKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClosureRequest"
+      responses:
+        "200":
+          description: The updated sub ledger.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubLedgerEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          description: "`incident_not_found`: no sub ledger for this incident."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/Error"
+webhooks:
+  workItemEvent:
+    post:
+      operationId: receiveWorkItemEvent
+      summary: An event, delivered by the service to the client's webhook (implemented by the client)
+      description: |
+        The body is the exact JSON the token's `bh` covers. Answer any 2xx to acknowledge; anything
+        else is retried after 30 s, doubling each time up to one hour. Dedupe on `event_id`, which
+        is also the token's `jti`. Events of one work item arrive in order.
+      security:
+        - serviceToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EventEnvelope"
+      responses:
+        "204":
+          description: Received.
+components:
+  securitySchemes:
+    clientToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Signed by the client (`iss` is its id, `aud` is the service id).
+    serviceToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Signed by the service (`iss` is the service id, `aud` is the client id, or `aegis`).
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: "1 to 128 characters from A-Z a-z 0-9 . _ : -"
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9._:-]{1,128}$"
+    WorkItemId:
+      name: work_item_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IncidentKey:
+      name: incident_key
+      in: path
+      required: true
+      schema:
+        type: string
+  responses:
+    Error:
+      description: The error envelope.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          const: false
+        data:
+          type: "null"
+        error:
+          $ref: "#/components/schemas/ErrorDetail"
+    WorkItemEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          const: true
+        data:
+          $ref: "#/components/schemas/WorkItemResponse"
+        error:
+          type: "null"
+    RegisterRepositoryEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          const: true
+        data:
+          $ref: "#/components/schemas/RegisterRepositoryResponse"
+        error:
+          type: "null"
+    CheckRepositoryEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          const: true
+        data:
+          $ref: "#/components/schemas/CheckRepositoryResponse"
+        error:
+          type: "null"
+    RemoveRepositoryEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          const: true
+        data:
+          $ref: "#/components/schemas/RemoveRepositoryResponse"
+        error:
+          type: "null"
+    EventListEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          const: true
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/EventEnvelope"
+        error:
+          type: "null"
+    AuditEntryResponse:
+      description: One audit-ledger (step-log) entry of an incident, with its hash links.
+      properties:
+        id:
+          title: Id
+          type: integer
+        work_item_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Work Item Id
+        stage:
+          title: Stage
+          type: string
+        round:
+          title: Round
+          type: integer
+        kind:
+          $ref: '#/components/schemas/StepKind'
+        input:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          title: Input
+          type: object
+        rationale:
+          title: Rationale
+          type: string
+        decision:
+          title: Decision
+          type: string
+        output:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          title: Output
+          type: object
+        at:
+          format: date-time
+          title: At
+          type: string
+        prev_hash:
+          title: Prev Hash
+          type: string
+        hash:
+          title: Hash
+          type: string
+      required:
+      - id
+      - work_item_id
+      - stage
+      - round
+      - kind
+      - input
+      - rationale
+      - decision
+      - output
+      - at
+      - prev_hash
+      - hash
+      title: AuditEntryResponse
+      type: object
+    AuditLedgerPage:
+      description: A page of the audit ledger, oldest first; `next_cursor` is null on
+        the last page.
+      properties:
+        entries:
+          items:
+            $ref: '#/components/schemas/AuditEntryResponse'
+          title: Entries
+          type: array
+        next_cursor:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Next Cursor
+      required:
+      - entries
+      - next_cursor
+      title: AuditLedgerPage
+      type: object
+    SubLedgerResponse:
+      description: The consolidated record of an incident.
+      properties:
+        incident_key:
+          title: Incident Key
+          type: string
+        status:
+          enum:
+          - open
+          - resolved
+          - closed
+          - reopened
+          - failed
+          title: Status
+          type: string
+        data:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          title: Data
+          type: object
+        updated_at:
+          format: date-time
+          title: Updated At
+          type: string
+      required:
+      - incident_key
+      - status
+      - data
+      - updated_at
+      title: SubLedgerResponse
+      type: object
+    ClosureRequest:
+      additionalProperties: false
+      description: Close an incident or reopen a closed one.
+      properties:
+        status:
+          enum:
+          - closed
+          - reopened
+          title: Status
+          type: string
+        by:
+          maxLength: 200
+          minLength: 1
+          title: By
+          type: string
+        note:
+          anyOf:
+          - maxLength: 2000
+            type: string
+          - type: 'null'
+          default: null
+          title: Note
+      required:
+      - status
+      - by
+      title: ClosureRequest
+      type: object
+    AuditLedgerEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          const: true
+        data:
+          $ref: "#/components/schemas/AuditLedgerPage"
+        error:
+          type: "null"
+    SubLedgerEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          const: true
+        data:
+          $ref: "#/components/schemas/SubLedgerResponse"
+        error:
+          type: "null"
+    StepListEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          const: true
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/StepResponse"
+        error:
+          type: "null"
+    ScreenshotListEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          const: true
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/ScreenshotResponse"
+        error:
+          type: "null"
+    QuestionListEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          const: true
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/QuestionResponse"
+        error:
+          type: "null"
+    ApprovalEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          const: true
+        data:
+          $ref: "#/components/schemas/AegisApprovalData"
+    StatusEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          additionalProperties:
+            type: string
+        error:
+          type: "null"
+    Jwks:
+      type: object
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          items:
+            type: object
+            required: [kty, crv, x, kid, alg, use]
+            properties:
+              kty:
+                const: OKP
+              crv:
+                const: Ed25519
+              x:
+                type: string
+                description: Base64url public key.
+              kid:
+                type: string
+              alg:
+                const: EdDSA
+              use:
+                const: sig
+    RepositoryRef:
+      additionalProperties: false
+      description: The repository to change and the code host it lives on (GitHub, GitLab, Bitbucket Cloud or Azure DevOps). `owner` is the GitHub account, the GitLab group (subgroups as `group/sub`), the Bitbucket workspace or the Azure DevOps `organization/project`; `name` is the repository. The host must be the one the operator registered the repository on (`aegis-sdlc repo add --provider`).
+      properties:
+        host:
+          enum:
+          - github
+          - gitlab
+          - bitbucket
+          - azure
+          title: Host
+          type: string
+        owner:
+          maxLength: 200
+          minLength: 1
+          pattern: ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$
+          title: Owner
+          type: string
+        name:
+          maxLength: 100
+          minLength: 1
+          pattern: ^[A-Za-z0-9._-]+$
+          title: Name
+          type: string
+      required:
+      - host
+      - owner
+      - name
+      title: RepositoryRef
+      type: object
+    WorkItemRequest:
+      additionalProperties: false
+      description: A signed request from a client to turn one approved code fix into a pull request.
+      properties:
+        incident_id:
+          maxLength: 64
+          minLength: 1
+          pattern: ^[A-Za-z0-9._:-]+$
+          title: Incident Id
+          type: string
+        diagnosis_id:
+          maxLength: 64
+          minLength: 1
+          pattern: ^[A-Za-z0-9._:-]+$
+          title: Diagnosis Id
+          type: string
+        plan_id:
+          maxLength: 64
+          minLength: 1
+          pattern: ^[A-Za-z0-9._:-]+$
+          title: Plan Id
+          type: string
+        approval_id:
+          maxLength: 64
+          minLength: 1
+          pattern: ^[A-Za-z0-9._:-]+$
+          title: Approval Id
+          type: string
+        approver:
+          maxLength: 200
+          minLength: 1
+          title: Approver
+          type: string
+        requester:
+          maxLength: 200
+          minLength: 1
+          title: Requester
+          type: string
+        repository:
+          $ref: '#/components/schemas/RepositoryRef'
+        base_branch:
+          maxLength: 255
+          minLength: 1
+          pattern: ^[A-Za-z0-9._/-]+$
+          title: Base Branch
+          type: string
+        acceptance_check:
+          maxLength: 4000
+          minLength: 1
+          title: Acceptance Check
+          type: string
+        environment:
+          anyOf:
+          - maxLength: 64
+            minLength: 1
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+            type: string
+          - type: 'null'
+          default: null
+          title: Environment
+      required:
+      - incident_id
+      - diagnosis_id
+      - plan_id
+      - approval_id
+      - approver
+      - requester
+      - repository
+      - base_branch
+      - acceptance_check
+      title: WorkItemRequest
+      type: object
+    AppProfileRequest:
+      additionalProperties: false
+      description: The deployed app of one environment, as Pre QA, Post QA and the deployment check reach it.
+      properties:
+        url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Url
+        version_url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Version Url
+        allow_writes:
+          default: false
+          title: Allow Writes
+          type: boolean
+      title: AppProfileRequest
+      type: object
+    RegisterRepositoryRequest:
+      additionalProperties: false
+      description: Register a repository for the calling client, and the app profile of one environment of it.
+      properties:
+        host:
+          enum:
+          - github
+          - gitlab
+          - bitbucket
+          - azure
+          title: Host
+          type: string
+        owner:
+          maxLength: 200
+          minLength: 1
+          pattern: ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$
+          title: Owner
+          type: string
+        name:
+          maxLength: 100
+          minLength: 1
+          pattern: ^[A-Za-z0-9._-]+$
+          title: Name
+          type: string
+        host_url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Host Url
+        base_branch:
+          maxLength: 255
+          minLength: 1
+          pattern: ^[A-Za-z0-9._/-]+$
+          title: Base Branch
+          type: string
+        environment:
+          maxLength: 64
+          minLength: 1
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+          title: Environment
+          type: string
+        app:
+          $ref: '#/components/schemas/AppProfileRequest'
+      required:
+      - host
+      - owner
+      - name
+      - base_branch
+      - environment
+      title: RegisterRepositoryRequest
+      type: object
+    CheckRepositoryRequest:
+      additionalProperties: false
+      description: Check that the service can work on a repository.
+      properties:
+        host:
+          enum:
+          - github
+          - gitlab
+          - bitbucket
+          - azure
+          title: Host
+          type: string
+        owner:
+          maxLength: 200
+          minLength: 1
+          pattern: ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$
+          title: Owner
+          type: string
+        name:
+          maxLength: 100
+          minLength: 1
+          pattern: ^[A-Za-z0-9._-]+$
+          title: Name
+          type: string
+        host_url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Host Url
+        base_branch:
+          maxLength: 255
+          minLength: 1
+          pattern: ^[A-Za-z0-9._/-]+$
+          title: Base Branch
+          type: string
+      required:
+      - host
+      - owner
+      - name
+      - base_branch
+      title: CheckRepositoryRequest
+      type: object
+    RemoveRepositoryRequest:
+      additionalProperties: false
+      description: Drop one environment's app profile, or (no environment) stop allowing the repository.
+      properties:
+        host:
+          enum:
+          - github
+          - gitlab
+          - bitbucket
+          - azure
+          title: Host
+          type: string
+        owner:
+          maxLength: 200
+          minLength: 1
+          pattern: ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$
+          title: Owner
+          type: string
+        name:
+          maxLength: 100
+          minLength: 1
+          pattern: ^[A-Za-z0-9._-]+$
+          title: Name
+          type: string
+        environment:
+          anyOf:
+          - maxLength: 64
+            minLength: 1
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+            type: string
+          - type: 'null'
+          default: null
+          title: Environment
+      required:
+      - host
+      - owner
+      - name
+      title: RemoveRepositoryRequest
+      type: object
+    RepositoryCheckResult:
+      description: One thing that was checked, in plain words.
+      properties:
+        name:
+          title: Name
+          type: string
+        ok:
+          title: Ok
+          type: boolean
+        detail:
+          title: Detail
+          type: string
+      required:
+      - name
+      - ok
+      - detail
+      title: RepositoryCheckResult
+      type: object
+    CheckOutcome:
+      description: What one named check found.
+      properties:
+        ok:
+          title: Ok
+          type: boolean
+        detail:
+          title: Detail
+          type: string
+      required:
+      - ok
+      - detail
+      title: CheckOutcome
+      type: object
+    CheckRepositoryResponse:
+      description: The checks of a repository; `ok` when every one passed.
+      properties:
+        ok:
+          title: Ok
+          type: boolean
+        checks:
+          items:
+            $ref: '#/components/schemas/RepositoryCheckResult'
+          title: Checks
+          type: array
+      required:
+      - ok
+      - checks
+      title: CheckRepositoryResponse
+      type: object
+    RegisterRepositoryResponse:
+      description: The repository is registered; `checks` is what the code host said, by check name (it never blocks registering).
+      properties:
+        registered:
+          const: true
+          default: true
+          title: Registered
+          type: boolean
+        repository_id:
+          title: Repository Id
+          type: string
+        checks:
+          additionalProperties:
+            $ref: '#/components/schemas/CheckOutcome'
+          title: Checks
+          type: object
+      required:
+      - repository_id
+      - checks
+      title: RegisterRepositoryResponse
+      type: object
+    RemoveRepositoryResponse:
+      description: 'What was removed: an environment''s app profile (`removed` is False when it had none) or the repository.'
+      properties:
+        removed:
+          title: Removed
+          type: boolean
+        scope:
+          enum:
+          - environment
+          - repository
+          title: Scope
+          type: string
+      required:
+      - removed
+      - scope
+      title: RemoveRepositoryResponse
+      type: object
+    JsonValue:
+      anyOf:
+      - type: string
+      - type: integer
+      - type: number
+      - type: boolean
+      - items:
+          $ref: '#/components/schemas/JsonValue'
+        type: array
+      - additionalProperties:
+          $ref: '#/components/schemas/JsonValue'
+        type: object
+      - type: 'null'
+    OpenQuestionResponse:
+      description: The question an item in `NEEDS_INFO` is waiting on.
+      properties:
+        id:
+          title: Id
+          type: string
+        question:
+          title: Question
+          type: string
+        asked_at:
+          format: date-time
+          title: Asked At
+          type: string
+      required:
+      - id
+      - question
+      - asked_at
+      title: OpenQuestionResponse
+      type: object
+    WorkItemStatus:
+      enum:
+      - RECEIVED
+      - REJECTED
+      - ACCEPTED
+      - PRE_QA
+      - ENVIRONMENT_ISSUE
+      - NOT_REPRODUCIBLE
+      - PLANNING
+      - NEEDS_INFO
+      - WRITING_TEST
+      - CODING
+      - TESTING
+      - SCANNING
+      - REVIEWING
+      - PR_OPEN
+      - DONE
+      - MERGED
+      - DEPLOYING
+      - POST_QA
+      - RESOLVED
+      - CLOSED
+      - FAILED
+      - CANCELLED
+      title: WorkItemStatus
+      type: string
+    WorkItemResponse:
+      description: A work item as the client sees it.
+      properties:
+        id:
+          title: Id
+          type: string
+        status:
+          $ref: '#/components/schemas/WorkItemStatus'
+        round:
+          title: Round
+          type: integer
+        incident_id:
+          title: Incident Id
+          type: string
+        approval_id:
+          title: Approval Id
+          type: string
+        repository:
+          title: Repository
+          type: string
+        base_branch:
+          title: Base Branch
+          type: string
+        reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Reason
+        reason_detail:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Reason Detail
+        reproducible:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Reproducible
+        pr_url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Pr Url
+        pr_number:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Pr Number
+        branch_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Branch Name
+        next_status:
+          anyOf:
+          - $ref: '#/components/schemas/WorkItemStatus'
+          - type: 'null'
+        open_question:
+          anyOf:
+          - $ref: '#/components/schemas/OpenQuestionResponse'
+          - type: 'null'
+        findings:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/JsonValue'
+            type: array
+          - type: 'null'
+          title: Findings
+        summary:
+          anyOf:
+          - additionalProperties:
+              $ref: '#/components/schemas/JsonValue'
+            type: object
+          - type: 'null'
+          title: Summary
+        created_at:
+          format: date-time
+          title: Created At
+          type: string
+        updated_at:
+          format: date-time
+          title: Updated At
+          type: string
+      required:
+      - id
+      - status
+      - round
+      - incident_id
+      - approval_id
+      - repository
+      - base_branch
+      - reason
+      - reason_detail
+      - reproducible
+      - pr_url
+      - pr_number
+      - branch_name
+      - next_status
+      - open_question
+      - findings
+      - summary
+      - created_at
+      - updated_at
+      title: WorkItemResponse
+      type: object
+    ClientReference:
+      description: The client's own ids, so it can match the event without a lookup.
+      properties:
+        incident_id:
+          title: Incident Id
+          type: string
+        approval_id:
+          title: Approval Id
+          type: string
+      required:
+      - incident_id
+      - approval_id
+      title: ClientReference
+      type: object
+    EventType:
+      enum:
+      - accepted
+      - rejected
+      - needs_info
+      - not_reproducible
+      - environment_issue
+      - pr_opened
+      - done
+      - rework
+      - merged
+      - deployed
+      - post_qa_failed
+      - resolved
+      - closed
+      - failed
+      - revert_opened
+      - step
+      title: EventType
+      type: string
+    EventEnvelope:
+      description: 'One event. `event_id` is a ULID: it sorts by time and is the `jti` of the delivery token.'
+      properties:
+        event_id:
+          title: Event Id
+          type: string
+        type:
+          $ref: '#/components/schemas/EventType'
+        work_item_id:
+          title: Work Item Id
+          type: string
+        client_reference:
+          $ref: '#/components/schemas/ClientReference'
+        occurred_at:
+          format: date-time
+          title: Occurred At
+          type: string
+        round:
+          title: Round
+          type: integer
+        data:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          title: Data
+          type: object
+      required:
+      - event_id
+      - type
+      - work_item_id
+      - client_reference
+      - occurred_at
+      - round
+      - data
+      title: EventEnvelope
+      type: object
+    ErrorDetail:
+      description: Why a request failed.
+      properties:
+        code:
+          title: Code
+          type: string
+        message:
+          title: Message
+          type: string
+        details:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          title: Details
+          type: object
+      required:
+      - code
+      - message
+      title: ErrorDetail
+      type: object
+    AegisApprovalData:
+      description: The `data` of Aegis's approval answer.
+      properties:
+        approval_id:
+          title: Approval Id
+          type: string
+        incident_id:
+          title: Incident Id
+          type: string
+        approver:
+          title: Approver
+          type: string
+        requester:
+          title: Requester
+          type: string
+        recorded_in_ledger:
+          title: Recorded In Ledger
+          type: boolean
+        repository:
+          $ref: '#/components/schemas/AegisApprovedRepository'
+        base_branch:
+          title: Base Branch
+          type: string
+        plan_id:
+          title: Plan Id
+          type: string
+        diagnosis_id:
+          title: Diagnosis Id
+          type: string
+        environment:
+          title: Environment
+          type: string
+        acceptance_check_sha256:
+          title: Acceptance Check Sha256
+          type: string
+      required:
+      - approval_id
+      - incident_id
+      - approver
+      - requester
+      - recorded_in_ledger
+      - repository
+      - base_branch
+      - plan_id
+      - diagnosis_id
+      - environment
+      - acceptance_check_sha256
+      title: AegisApprovalData
+      type: object
+    AegisApprovedRepository:
+      description: The repository the approval was given for.
+      properties:
+        host:
+          title: Host
+          type: string
+        owner:
+          title: Owner
+          type: string
+        name:
+          title: Name
+          type: string
+      required:
+      - host
+      - owner
+      - name
+      title: AegisApprovedRepository
+      type: object
+    AnswerRequest:
+      additionalProperties: false
+      description: The client's answer to the question a stage asked.
+      properties:
+        question_id:
+          format: uuid
+          title: Question Id
+          type: string
+        answer:
+          maxLength: 8000
+          minLength: 1
+          title: Answer
+          type: string
+        answered_by:
+          maxLength: 200
+          minLength: 1
+          title: Answered By
+          type: string
+      required:
+      - question_id
+      - answer
+      - answered_by
+      title: AnswerRequest
+      type: object
+    CancelRequest:
+      additionalProperties: false
+      description: Stop work on an item for good.
+      properties:
+        by:
+          maxLength: 200
+          minLength: 1
+          title: By
+          type: string
+        reason:
+          maxLength: 2000
+          minLength: 1
+          title: Reason
+          type: string
+      required:
+      - by
+      - reason
+      title: CancelRequest
+      type: object
+    EnvironmentResolvedRequest:
+      additionalProperties: false
+      description: A person confirmed the environment problem is fixed, so the item is closed.
+      properties:
+        by:
+          maxLength: 200
+          minLength: 1
+          title: By
+          type: string
+        note:
+          default: ''
+          maxLength: 2000
+          title: Note
+          type: string
+      required:
+      - by
+      title: EnvironmentResolvedRequest
+      type: object
+    RevertRequest:
+      additionalProperties: false
+      description: 'A person wants the merged fix of an item reverted: a revert pull request is opened on the code host.'
+      properties:
+        by:
+          maxLength: 200
+          minLength: 1
+          title: By
+          type: string
+        reason:
+          maxLength: 2000
+          minLength: 1
+          title: Reason
+          type: string
+      required:
+      - by
+      - reason
+      title: RevertRequest
+      type: object
+    ChangesRequestedRequest:
+      additionalProperties: false
+      description: A reviewer wants changes to the pull request of a `DONE` item.
+      properties:
+        by:
+          maxLength: 200
+          minLength: 1
+          title: By
+          type: string
+        comments:
+          items:
+            maxLength: 4000
+            minLength: 1
+            type: string
+          maxItems: 20
+          minItems: 1
+          title: Comments
+          type: array
+      required:
+      - by
+      - comments
+      title: ChangesRequestedRequest
+      type: object
+    QuestionResponse:
+      description: A question and, once given, its answer.
+      properties:
+        id:
+          title: Id
+          type: string
+        stage:
+          title: Stage
+          type: string
+        round:
+          title: Round
+          type: integer
+        question:
+          title: Question
+          type: string
+        asked_at:
+          format: date-time
+          title: Asked At
+          type: string
+        answered_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          title: Answered At
+        answer:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Answer
+        answered_by:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Answered By
+      required:
+      - id
+      - stage
+      - round
+      - question
+      - asked_at
+      - answered_at
+      - answer
+      - answered_by
+      title: QuestionResponse
+      type: object
+    StepKind:
+      enum:
+      - decision
+      - check
+      - model_call
+      - tool_call
+      - event
+      title: StepKind
+      type: string
+    ScreenshotResponse:
+      description: One page the tester screenshotted from base or from the change; the PNG is fetched on its own.
+      properties:
+        id:
+          format: uuid
+          title: Id
+          type: string
+        side:
+          enum:
+          - base
+          - work
+          title: Side
+          type: string
+        ordinal:
+          title: Ordinal
+          type: integer
+        page_path:
+          title: Page Path
+          type: string
+        page_status:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Page Status
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Title
+        error:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Error
+        sha256:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Sha256
+        has_image:
+          title: Has Image
+          type: boolean
+        created_at:
+          format: date-time
+          title: Created At
+          type: string
+      required:
+      - id
+      - side
+      - ordinal
+      - page_path
+      - page_status
+      - title
+      - error
+      - sha256
+      - has_image
+      - created_at
+      title: ScreenshotResponse
+      type: object
+    StepResponse:
+      description: One step-log entry of a work item.
+      properties:
+        id:
+          title: Id
+          type: integer
+        stage:
+          title: Stage
+          type: string
+        round:
+          title: Round
+          type: integer
+        kind:
+          $ref: '#/components/schemas/StepKind'
+        input:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          title: Input
+          type: object
+        rationale:
+          title: Rationale
+          type: string
+        decision:
+          title: Decision
+          type: string
+        output:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          title: Output
+          type: object
+        at:
+          format: date-time
+          title: At
+          type: string
+      required:
+      - id
+      - stage
+      - round
+      - kind
+      - input
+      - rationale
+      - decision
+      - output
+      - at
+      title: StepResponse
+      type: object
+    AcceptedData:
+      additionalProperties: false
+      description: '`accepted`: nothing beyond the envelope.'
+      properties: {}
+      title: AcceptedData
+      type: object
+    RejectionReason:
+      description: Why intake refused a work item; sent to the client as `reason` in the `rejected` event.
+      enum:
+      - approver_is_requester
+      - repository_not_allowed
+      - daily_limit_reached
+      - open_pr_limit_reached
+      - approval_not_recorded
+      - approval_mismatch
+      - approval_unverifiable
+      title: RejectionReason
+      type: string
+    RejectedData:
+      additionalProperties: false
+      description: '`rejected`: intake refused the item.'
+      properties:
+        reason:
+          $ref: '#/components/schemas/RejectionReason'
+        detail:
+          title: Detail
+          type: string
+      required:
+      - reason
+      - detail
+      title: RejectedData
+      type: object
+    Stage:
+      description: A unit of work the orchestrator hands to a stage runner.
+      enum:
+      - pre_qa
+      - planner
+      - qa
+      - coder
+      - tester
+      - scanner
+      - reviewer
+      - publisher
+      - deploy_checker
+      - post_qa
+      title: Stage
+      type: string
+    NeedsInfoData:
+      additionalProperties: false
+      description: '`needs_info`: a stage needs an answer. `reminder` is true for a repeat of an unanswered question.'
+      properties:
+        question_id:
+          title: Question Id
+          type: string
+        question:
+          title: Question
+          type: string
+        stage:
+          $ref: '#/components/schemas/Stage'
+        reminder:
+          title: Reminder
+          type: boolean
+      required:
+      - question_id
+      - question
+      - stage
+      - reminder
+      title: NeedsInfoData
+      type: object
+    NotReproducibleData:
+      additionalProperties: false
+      description: '`not_reproducible`: the problem could not be reproduced; the item ends as `NOT_REPRODUCIBLE`.'
+      properties:
+        reason:
+          title: Reason
+          type: string
+      required:
+      - reason
+      title: NotReproducibleData
+      type: object
+    EnvironmentIssueData:
+      additionalProperties: false
+      description: '`environment_issue`: Pre QA reproduced the problem, but the environment is at fault; the item waits for a person.'
+      properties:
+        summary:
+          title: Summary
+          type: string
+        suggested_fix:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Suggested Fix
+        evidence:
+          title: Evidence
+          type: string
+        reproduced_on:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Reproduced On
+        app_down:
+          anyOf:
+          - additionalProperties:
+              $ref: '#/components/schemas/JsonValue'
+            type: object
+          - type: 'null'
+          default: null
+          title: App Down
+      required:
+      - summary
+      - suggested_fix
+      - evidence
+      title: EnvironmentIssueData
+      type: object
+    PrOpenedData:
+      additionalProperties: false
+      description: '`pr_opened`: the pull request exists.'
+      properties:
+        pr_url:
+          title: Pr Url
+          type: string
+        pr_number:
+          title: Pr Number
+          type: integer
+        branch:
+          title: Branch
+          type: string
+      required:
+      - pr_url
+      - pr_number
+      - branch
+      title: PrOpenedData
+      type: object
+    DoneData:
+      additionalProperties: false
+      description: '`done`: CI is green on the pull request. `summary` holds `pre_qa`, `plan`, `change_summary`, `files`, `scan_notes` and `result`.'
+      properties:
+        pr_url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Pr Url
+        summary:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          title: Summary
+          type: object
+      required:
+      - pr_url
+      - summary
+      title: DoneData
+      type: object
+    ReworkData:
+      additionalProperties: false
+      description: '`rework`: the item goes back to coding in `round`. `details` depends on `cause`.'
+      properties:
+        round:
+          title: Round
+          type: integer
+        cause:
+          enum:
+          - test_failures
+          - scanner_blockers
+          - review_blockers
+          - ci_red
+          - changes_requested
+          title: Cause
+          type: string
+        details:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          title: Details
+          type: object
+      required:
+      - round
+      - cause
+      - details
+      title: ReworkData
+      type: object
+    MergedData:
+      additionalProperties: false
+      description: '`merged`: a person merged the pull request.'
+      properties:
+        pr_url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Pr Url
+        merged_by:
+          title: Merged By
+          type: string
+        summary:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          title: Summary
+          type: object
+      required:
+      - pr_url
+      - merged_by
+      - summary
+      title: MergedData
+      type: object
+    ClosedData:
+      additionalProperties: false
+      description: '`closed`: the item ended without a merge, in one of two shapes.
+
+
+        A person closed the pull request (`pr_url`, `closed_by`), or confirmed the environment is fixed after
+
+        `environment_issue` (`reason` `environment_resolved`, `by`).'
+      properties:
+        pr_url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Pr Url
+        closed_by:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Closed By
+        reason:
+          anyOf:
+          - const: environment_resolved
+            type: string
+          - type: 'null'
+          default: null
+          title: Reason
+        by:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: By
+      title: ClosedData
+      type: object
+    FailedData:
+      additionalProperties: false
+      description: '`failed`: the item ended without a pull request to merge.'
+      properties:
+        reason:
+          enum:
+          - rounds_exhausted
+          - stage_failed
+          - stage_error
+          - cancelled
+          - no_answer
+          - ci_timeout
+          - deploy_not_confirmed
+          - post_qa_retry_exhausted
+          title: Reason
+          type: string
+        detail:
+          title: Detail
+          type: string
+      required:
+      - reason
+      - detail
+      title: FailedData
+      type: object
+    DeployedData:
+      additionalProperties: false
+      description: '`deployed`: the deployment check found that the app runs the merged commit.'
+      properties:
+        head_sha:
+          title: Head Sha
+          type: string
+        evidence:
+          title: Evidence
+          type: string
+      required:
+      - head_sha
+      - evidence
+      title: DeployedData
+      type: object
+    PostQaFailedData:
+      additionalProperties: false
+      description: '`post_qa_failed`: Post QA did not verify the deployed app; the item is planned again in `round`.'
+      properties:
+        round:
+          title: Round
+          type: integer
+        details:
+          title: Details
+          type: string
+      required:
+      - round
+      - details
+      title: PostQaFailedData
+      type: object
+    ResolvedData:
+      additionalProperties: false
+      description: '`resolved`: Post QA verified the deployed app; `summary` holds what the item recorded along the way.
+
+
+        The rest starts Oversight''s 7-day watch: the Pre QA `error_signature`, the deployed commit (`merge_sha`), when the
+
+        deployment was confirmed (`deployed_at`, ISO 8601 UTC) and the pull request.'
+      properties:
+        evidence:
+          title: Evidence
+          type: string
+        summary:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          title: Summary
+          type: object
+        error_signature:
+          title: Error Signature
+          type: string
+        merge_sha:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Merge Sha
+        deployed_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Deployed At
+        pr_url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Pr Url
+      required:
+      - evidence
+      - summary
+      - error_signature
+      - merge_sha
+      - deployed_at
+      - pr_url
+      title: ResolvedData
+      type: object
+    RevertOpenedData:
+      additionalProperties: false
+      description: '`revert_opened`: a person asked to revert the merged fix and the revert pull request is open on the code host.
+
+
+        Nothing merges it here: a person reviews and merges it on the host.'
+      properties:
+        pr_url:
+          title: Pr Url
+          type: string
+        pr_number:
+          title: Pr Number
+          type: integer
+      required:
+      - pr_url
+      - pr_number
+      title: RevertOpenedData
+      type: object
+    StepData:
+      additionalProperties: false
+      description: '`step`: one summarised step of a stage''s agent loop; no prompt, reply, tool argument or tool output is in it.'
+      properties:
+        stage:
+          $ref: '#/components/schemas/Stage'
+        step:
+          title: Step
+          type: integer
+        tool:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Tool
+        outcome:
+          title: Outcome
+          type: string
+        summary:
+          title: Summary
+          type: string
+      required:
+      - stage
+      - step
+      - tool
+      - outcome
+      - summary
+      title: StepData
+      type: object
+    LlmAgent:
+      description: The agents of the service that call a model. Each has its own linked model in the Aegis console.
+      enum:
+      - sdlc_planner
+      - sdlc_qa
+      - sdlc_coder
+      - sdlc_reviewer
+      title: LlmAgent
+      type: string
+    LlmPart:
+      additionalProperties: false
+      description: One part of the prompt. With a `label` it is data (quoted, screened, never an instruction); without one, an instruction.
+      properties:
+        role:
+          enum:
+          - system
+          - user
+          title: Role
+          type: string
+        content:
+          maxLength: 200000
+          minLength: 1
+          title: Content
+          type: string
+        label:
+          anyOf:
+          - maxLength: 60
+            minLength: 1
+            type: string
+          - type: 'null'
+          default: null
+          description: Names the data ("file src/app.py", "test output"). Only on a `user` part.
+          title: Label
+      required:
+      - role
+      - content
+      title: LlmPart
+      type: object
+    LlmCompleteRequest:
+      additionalProperties: false
+      description: One model call for one of the service's agents.
+      properties:
+        messages:
+          items:
+            $ref: '#/components/schemas/LlmPart'
+          maxItems: 64
+          minItems: 1
+          title: Messages
+          type: array
+        schema:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          default: null
+          description: JSON Schema (draft 2020-12, at most 32 KB) the answer must match. Without it the answer is text.
+          title: Schema
+        max_tokens:
+          default: 4096
+          description: The most tokens the model may write.
+          maximum: 16384
+          minimum: 1
+          title: Max Tokens
+          type: integer
+        timeout_seconds:
+          description: The whole call, repair included; the model's own timeout also applies.
+          maximum: 300
+          minimum: 1
+          title: Timeout Seconds
+          type: number
+        incident_id:
+          anyOf:
+          - maxLength: 64
+            minLength: 1
+            pattern: ^[A-Za-z0-9._:-]+$
+            type: string
+          - type: 'null'
+          default: null
+          description: The incident the call is for (its key or UUID), so the run is linked to it and a pause in its product or environment applies.
+          title: Incident Id
+      required:
+      - messages
+      - timeout_seconds
+      title: LlmCompleteRequest
+      type: object
+    LlmUsage:
+      description: What the call cost.
+      properties:
+        input_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Input Tokens
+        output_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Output Tokens
+        attempts:
+          description: 2 when the first answer was repaired.
+          title: Attempts
+          type: integer
+      required:
+      - input_tokens
+      - output_tokens
+      - attempts
+      title: LlmUsage
+      type: object
+    LlmCompleteData:
+      description: The model's answer. Exactly one of `content` and `structured` is set.
+      properties:
+        content:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Content
+        structured:
+          $ref: '#/components/schemas/JsonValue'
+        model_alias:
+          description: The model's name in the Aegis console.
+          title: Model Alias
+          type: string
+        latency_ms:
+          title: Latency Ms
+          type: integer
+        usage:
+          $ref: '#/components/schemas/LlmUsage'
+        flagged_lines:
+          description: Lines of the data parts that read like instructions to a model. They were quoted as data and not obeyed.
+          title: Flagged Lines
+          type: integer
+        run_id:
+          description: The agent run Aegis recorded for this call.
+          title: Run Id
+          type: string
+      required:
+      - content
+      - structured
+      - model_alias
+      - latency_ms
+      - usage
+      - flagged_lines
+      - run_id
+      title: LlmCompleteData
+      type: object
+    LlmCompleteEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          const: true
+        data:
+          $ref: "#/components/schemas/LlmCompleteData"
+        error:
+          type: "null"
+    WorkContextIncident:
+      description: The incident, as the planner needs it.
+      properties:
+        id:
+          title: Id
+          type: string
+        key:
+          title: Key
+          type: string
+        title:
+          title: Title
+          type: string
+        summary:
+          title: Summary
+          type: string
+        product:
+          title: Product
+          type: string
+        environment:
+          title: Environment
+          type: string
+        entity:
+          title: Entity
+          type: string
+        rule_id:
+          title: Rule Id
+          type: string
+        priority:
+          title: Priority
+          type: string
+        status:
+          title: Status
+          type: string
+        first_seen_at:
+          format: date-time
+          title: First Seen At
+          type: string
+        last_seen_at:
+          format: date-time
+          title: Last Seen At
+          type: string
+      required:
+      - id
+      - key
+      - title
+      - summary
+      - product
+      - environment
+      - entity
+      - rule_id
+      - priority
+      - status
+      - first_seen_at
+      - last_seen_at
+      title: WorkContextIncident
+      type: object
+    WorkContextDiagnosis:
+      description: The diagnosis Aegis accepted (the latest draft that was not rejected).
+      properties:
+        id:
+          title: Id
+          type: string
+        version:
+          title: Version
+          type: integer
+        cause:
+          title: Cause
+          type: string
+        steps:
+          items:
+            type: string
+          title: Steps
+          type: array
+        risks:
+          items:
+            type: string
+          title: Risks
+          type: array
+        confidence:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Confidence
+      required:
+      - id
+      - version
+      - cause
+      - steps
+      - risks
+      - confidence
+      title: WorkContextDiagnosis
+      type: object
+    WorkContextPlan:
+      description: Planning's answer for this incident, a code change needed.
+      properties:
+        id:
+          title: Id
+          type: string
+        round:
+          title: Round
+          type: integer
+        plan_kind:
+          const: code_change_needed
+          title: Plan Kind
+          type: string
+        code_change:
+          description: What has to change in the code, as Planning described it.
+          title: Code Change
+          type: string
+        decided_at:
+          format: date-time
+          title: Decided At
+          type: string
+      required:
+      - id
+      - round
+      - plan_kind
+      - code_change
+      - decided_at
+      title: WorkContextPlan
+      type: object
+    WorkContextApproval:
+      description: The approval of the code fix, when there is one.
+      properties:
+        id:
+          title: Id
+          type: string
+        state:
+          title: State
+          type: string
+        decided_by:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Decided By
+        requested_by:
+          title: Requested By
+          type: string
+      required:
+      - id
+      - state
+      - decided_by
+      - requested_by
+      title: WorkContextApproval
+      type: object
+    WorkContext:
+      description: What the SDLC service reads about an incident before planning. Evidence lines are redacted.
+      properties:
+        incident:
+          $ref: '#/components/schemas/WorkContextIncident'
+        evidence:
+          items:
+            type: string
+          title: Evidence
+          type: array
+        evidence_truncated:
+          description: True when older lines were left out (only the latest 100 are sent).
+          title: Evidence Truncated
+          type: boolean
+        diagnosis:
+          anyOf:
+          - $ref: '#/components/schemas/WorkContextDiagnosis'
+          - type: 'null'
+        plan:
+          anyOf:
+          - $ref: '#/components/schemas/WorkContextPlan'
+          - type: 'null'
+        approval:
+          anyOf:
+          - $ref: '#/components/schemas/WorkContextApproval'
+          - type: 'null'
+      required:
+      - incident
+      - evidence
+      - evidence_truncated
+      - diagnosis
+      - plan
+      - approval
+      title: WorkContext
+      type: object
+    WorkContextEnvelope:
+      type: object
+      required: [success, data, error]
+      properties:
+        success:
+          const: true
+        data:
+          $ref: "#/components/schemas/WorkContext"
+        error:
+          type: "null"

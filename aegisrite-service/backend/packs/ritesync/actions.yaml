@@ -1,0 +1,188 @@
+# Actions RiteSync exposes to Aegis through the action-endpoint contract
+# (contracts/action-endpoint.v1.yaml). Phase 3 story 19 (decisions G22, G23) adds A02-A06, the
+# actions RiteSync's error document's workarounds need; the faults' plans that use them are in
+# packs/ritesync/knowledge/catalog/faults/. Precondition and verification wording follows the
+# document and runbooks R1-R7, to be confirmed by the RiteSync team. Each runs on the Action
+# endpoint an Admin saves on the environment's System Map.
+#
+# `preview` is the call in words on the approval: {param} is a parameter, {param|text} shows the
+# text when the parameter isn't given. `affects` names the kinds of box on the System Map the
+# action changes (frontend, backend, app, database, bus, sftp, saas), so the approval says which
+# of the environment's boxes it touches (story M-09).
+actions:
+  - code: A01
+    name: Re-queue table
+    description: >-
+      Re-queues one table's extraction so that its held batches are processed again, as an
+      initial or incremental load.
+    preview: Re-queue {table} with {load_type|its configured load type}
+    endpoint_path: /aegis/actions/A01
+    parameters_schema:
+      type: object
+      required: [table]
+      additionalProperties: false
+      properties:
+        table:
+          type: string
+          minLength: 1
+        load_type:
+          description: >-
+            RiteSync's own spelling. Without it, the table's configured type: IntialLoad for a
+            FULLREFRESH table (ATTRIBUTE9), IncrementalLoad otherwise.
+          enum: [IntialLoad, IncrementalLoad]
+        window:
+          type: string
+          description: Optional ISO 8601 time interval to re-extract, e.g. 2026-10-08T09:00Z/13:00Z
+    precondition: The table isn't being extracted or loaded right now.
+    verification: The table's next run finishes without the error.
+    rollback: None needed; a re-queue only runs the extraction again.
+    affected_systems: [RiteSync extraction worker]
+    affects: [backend]
+    enabled: true
+
+  - code: A02
+    name: Remove leftover BIP object
+    description: >-
+      Deletes a data model or report an earlier run left in the service account's BI Publisher
+      catalog (the ConverRite folder), so the next run can create it again.
+    preview: Delete {object} from the ConverRite folder of the BI Publisher catalog for {table}
+    endpoint_path: /aegis/actions/A02
+    parameters_schema:
+      type: object
+      required: [table, object]
+      additionalProperties: false
+      properties:
+        table:
+          type: string
+          minLength: 1
+        object:
+          type: string
+          description: >-
+            The object's file name in the service account's ConverRite folder, from the error
+            line, e.g. 2404_0.xdm. Only the name: the path holds the account's user name, which
+            the connector redacts.
+          pattern: '^[^/]+\.xd[mo]$'
+    precondition: The object exists in the service account's catalog and belongs to this table's request.
+    verification: The object is no longer in the catalog.
+    rollback: None needed; the next run creates the object again.
+    affected_systems: [Fusion BI Publisher catalog]
+    affects: [saas]
+    enabled: true
+
+  - code: A03
+    name: Initial load
+    description: >-
+      Runs a full (initial) load of one table, replacing its data in the target. Tables over
+      1 million rows in Fusion need an approval first (runbook R3).
+    preview: Run an initial (full) load of {table}
+    endpoint_path: /aegis/actions/A03
+    parameters_schema:
+      type: object
+      required: [table]
+      additionalProperties: false
+      properties:
+        table:
+          type: string
+          minLength: 1
+    precondition: The table isn't being extracted or loaded right now.
+    verification: The load finishes and the target's row count matches the source's.
+    rollback: None; an initial load replaces the table's data, so the next one restores it.
+    affected_systems: [RiteSync extraction worker, RiteSync loader, target table]
+    affects: [backend, database]
+    enabled: true
+
+  - code: A04
+    name: Rewind watermark
+    description: >-
+      Sets the table's extraction time back to its last good point, minus a margin, and lets the
+      next incremental load repair the duplicated rows (runbook R6). Never more than
+      max_rewind_hours.
+    preview: Rewind {table}'s extraction time to its last good point (at most {max_rewind_hours|48} hours back) and run an incremental load
+    endpoint_path: /aegis/actions/A04
+    parameters_schema:
+      type: object
+      required: [table]
+      additionalProperties: false
+      properties:
+        table:
+          type: string
+          minLength: 1
+        max_rewind_hours:
+          type: string
+          pattern: '^[0-9]{1,2}$'
+          description: Hours, 1 to 48; the document's limit is 2 days.
+    precondition: The table's duplicates are by primary key; duplicates by ROW_ID need a person.
+    verification: The next run has no duplicates.
+    rollback: Set the extraction time back to where it was.
+    affected_systems: [RiteSync control table (RITE_MASTER_SYNC), RiteSync loader]
+    affects: [database, backend]
+    enabled: true
+
+  - code: A05
+    name: Set full refresh
+    description: >-
+      Sets the table to FULL REFRESH (ATTRIBUTE9) so every run reloads it in full, for tables
+      with no ROW_ID or primary key (runbook R5).
+    preview: Set {table} to FULL REFRESH (ATTRIBUTE9)
+    endpoint_path: /aegis/actions/A05
+    parameters_schema:
+      type: object
+      required: [table]
+      additionalProperties: false
+      properties:
+        table:
+          type: string
+          minLength: 1
+    precondition: The table has no ROW_ID or primary key.
+    verification: ATTRIBUTE9 reads FULLREFRESH.
+    rollback: Clear ATTRIBUTE9.
+    affected_systems: [RiteSync control table (RITE_MASTER_SYNC)]
+    affects: [database]
+    enabled: true
+
+  - code: A06
+    name: Set ORDER_BY
+    description: >-
+      Sets the table's ORDER_BY to its ROW_ID or primary key, so inserts into the target are
+      ordered (runbook R5).
+    preview: Set {table}'s ORDER_BY to its ROW_ID or primary key
+    endpoint_path: /aegis/actions/A06
+    parameters_schema:
+      type: object
+      required: [table]
+      additionalProperties: false
+      properties:
+        table:
+          type: string
+          minLength: 1
+    precondition: The table has a ROW_ID or primary key.
+    verification: ORDER_BY names the key.
+    rollback: Restore the previous ORDER_BY.
+    affected_systems: [RiteSync control table (RITE_MASTER_SYNC)]
+    affects: [database]
+    enabled: true
+
+  - code: A08
+    name: Restart service
+    description: >-
+      Restarts one container of RiteSync's stack, or starts it when it is stopped, so a service
+      that went down comes back (the test kit's fix for make demo-outage).
+    preview: Restart the {service} service
+    endpoint_path: /aegis/actions/A08
+    parameters_schema:
+      type: object
+      required: [service]
+      additionalProperties: false
+      properties:
+        service:
+          type: string
+          pattern: '^[a-z][a-z0-9_-]*$'
+          description: >-
+            The service's name in RiteSync's stack, e.g. ui, edge, backend, loader. The endpoint
+            refuses a name it may not restart.
+    precondition: The service is stopped or unhealthy, and restarting it interrupts nothing in flight that matters.
+    verification: The service is running again and answers its health check.
+    rollback: None needed; a restart changes no data.
+    affected_systems: [RiteSync service container]
+    affects: [frontend, backend]
+    enabled: true

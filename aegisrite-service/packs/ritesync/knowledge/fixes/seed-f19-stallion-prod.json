@@ -1,0 +1,15 @@
+{
+  "fix_id": "seed-f19-stallion-prod",
+  "title": "Seeded from the error document: F19 \"Incorrect syntax near ','\" on insert (STALLION_PROD)",
+  "product": "RITESYNC",
+  "rule_id": "F19",
+  "component": "Loader (MSSQL)",
+  "error_text": "Error While Insert Into Target Instance: Incorrect syntax near ','.",
+  "root_cause": "The MSSQL target rejected the insert with \"Incorrect syntax near ','\": the table's ORDER_BY in RITE_MASTER_SYNC named no ROW_ID or primary key, so the generated statement was incomplete.",
+  "resolution": "Checked the ORDER_BY column in RITE_MASTER_SYNC; the table has a primary key, so ORDER_BY was set to it, then the table was initial-loaded: UPDATE RITE_MASTER_SYNC SET request_type = 'IntialLoad' WHERE REQUEST_ID IN (...); Aegis's plan: A06 (set ORDER_BY) then A03 (initial load). (Seeded from the error document, STALLION_PROD sheet; not a recorded incident.)",
+  "resolution_type": "action",
+  "verification_outcome": "unverified",
+  "seeded": true,
+  "environment": "STALLION_PROD",
+  "source": "RiteSync error document, STALLION_PROD sheet"
+}

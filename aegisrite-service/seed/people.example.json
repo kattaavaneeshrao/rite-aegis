@@ -1,0 +1,4 @@
+[
+  {"email": "jane.doe@rite.digital", "name": "Jane Doe", "roles": ["Admin"]},
+  {"email": "sam.lee@rite.digital", "name": "Sam Lee", "roles": ["Operator", "OnCall"]}
+]

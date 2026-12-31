@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "investigate",
+    "implemented": true
+  },
+  "component": "Target",
+  "description": "The target column is too small for the data now arriving (ORA-12899), or a new column appeared: the source schema changed.",
+  "item_id": "F23",
+  "kind": "fault",
+  "severity": "high",
+  "source": "Blueprint F9",
+  "tier": "investigate",
+  "title": "Schema drift (new or longer column)",
+  "usual_fix": "A DBA widens or adds the column (Sentinel drafts the DDL and sizes it with 10% headroom), then the failed window is re-synced."
+}

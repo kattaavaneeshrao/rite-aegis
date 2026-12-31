@@ -1,0 +1,15 @@
+{
+  "fix_id": "seed-f03-sunrun-dev",
+  "title": "Seeded from the error document: F03 invalid BIPSessionToken (SUNRUN_DEV)",
+  "product": "RITESYNC",
+  "rule_id": "F03",
+  "component": "Fusion BIP",
+  "error_text": "Error While Creating The Data Model: PublicReportService::validateSession Failure: due to invalid BIPSessionToken [REDACTED]",
+  "root_cause": "The BI Publisher session token was invalid when the extractor created its data model: the session had expired or been dropped. The data was fine.",
+  "resolution": "Re-queued the table with the load type its request_type in RITE_MASTER_SYNC already had: UPDATE RITE_MASTER_SYNC SET request_type = 'IntialLoad' WHERE REQUEST_ID IN (...); for an initial-load table, or UPDATE RITE_MASTER_SYNC SET request_type = 'IncrementalLoad' WHERE REQUEST_ID IN (...); for an incremental one. A new session is opened on the next run. Aegis's action: A01. (Seeded from the error document, SUNRUN_DEV sheet; not a recorded incident.)",
+  "resolution_type": "action",
+  "verification_outcome": "unverified",
+  "seeded": true,
+  "environment": "SUNRUN_DEV",
+  "source": "RiteSync error document, SUNRUN_DEV sheet"
+}

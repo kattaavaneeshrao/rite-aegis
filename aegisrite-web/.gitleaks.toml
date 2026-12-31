@@ -1,0 +1,15 @@
+# gitleaks: every default rule, minus the places that hold made-up values on purpose.
+#
+# Tests may use secret-shaped strings to prove they are never shown. Reviewed values that are only in old commits are
+# in .gitleaksignore.
+# Reviewed against SecureRite's scan of 16 Dec 2026 (aegisrite-web@2eb2d1e77909).
+# Real secrets live only in OCI Vault: never add a path here to make a real one pass.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test files: made-up values by design"
+paths = [
+  '''\.test\.tsx?$''',
+]

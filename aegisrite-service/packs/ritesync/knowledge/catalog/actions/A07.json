@@ -1,0 +1,10 @@
+{
+  "attributes": {
+    "implemented": true,
+    "protective": true
+  },
+  "item_id": "A07",
+  "kind": "action",
+  "tier": "auto",
+  "title": "Hold table"
+}

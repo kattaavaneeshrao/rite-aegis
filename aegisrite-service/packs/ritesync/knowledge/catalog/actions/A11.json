@@ -1,0 +1,10 @@
+{
+  "attributes": {
+    "implemented": false,
+    "protective": false
+  },
+  "item_id": "A11",
+  "kind": "action",
+  "tier": "approve",
+  "title": "Remove extra target rows"
+}

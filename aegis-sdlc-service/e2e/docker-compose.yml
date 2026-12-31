@@ -1,0 +1,239 @@
+# The SDLC v5 end-to-end stack. Project name `sdlc-e2e`; run it with e2e/run.sh (it makes the keys, the CA and the images first).
+#
+# Real: the SDLC service (api, worker, beat, sandboxd with the real sandbox containers), the Public API gateway, Postgres,
+# Redis, the model (the user's local Qwen gateway, joined as an external network).
+# Test doubles: Aegis (fake-aegis), GitHub (mock-github), the platform that runs the demo app (demo-app).
+name: sdlc-e2e
+
+x-sdlc-env: &sdlc-env
+  SDLC_DATABASE_URL: postgresql+asyncpg://sdlc:${POSTGRES_PASSWORD}@db:5432/aegis_sdlc
+  SDLC_REDIS_URL: redis://redis:6379/0
+  SDLC_SIGNING_KEY_FILE: /keys/sdlc-signing.pem
+  SDLC_APP_ENV: test
+  # the service talks to Aegis only through the Public API (v5 plan section 7); its tokens are addressed to the gateway
+  SDLC_AEGIS_BASE_URL: http://public-api:8080
+  SDLC_AEGIS_AUDIENCE: public-api
+  SDLC_SANDBOX_URL: http://sandboxd:8080
+  SDLC_SANDBOX_TOKEN: ${SANDBOX_TOKEN}
+  SDLC_GITHUB_APP_ID: ${GITHUB_APP_ID}
+  SDLC_GITHUB_APP_PRIVATE_KEY_FILE: /keys/github-app.pem
+  SDLC_GITHUB_API_URL: http://mock-github:9000
+  SDLC_GITHUB_POLL_SECONDS: "30"
+  SDLC_DEPLOY_POLL_SECONDS: "10"
+  SDLC_DEPLOY_TIMEOUT_SECONDS: "600"
+  SDLC_CONCURRENT_WORK_ITEMS: "1"
+  SDLC_STAGE_TIMEOUT_SECONDS: "1500"
+  SDLC_TEST_RUN_TIMEOUT_SECONDS: "300"
+  SDLC_LLM_TIMEOUT_SECONDS: "150"
+  # the demo app is on this stack's Docker network (a private address): the operator lists Docker's ranges
+  SDLC_APP_NETWORKS: 172.16.0.0/12,192.168.0.0/16
+
+x-sandbox-env: &sandbox-env
+  SDLC_APP_ENV: test
+  SDLC_SANDBOX_TOKEN: ${SANDBOX_TOKEN}
+  SDLC_SANDBOX_WS_NETWORK: sdlc-e2e-sb-ws
+  SDLC_SANDBOX_DEPS_NETWORK: sdlc-e2e-sb-deps
+  SDLC_SANDBOX_WS_PROXY: http://e2e-egress-ws:3128
+  SDLC_SANDBOX_DEPS_PROXY: http://e2e-egress-deps:3128
+  SDLC_SANDBOX_IMAGES: |-
+    {
+      "workspace": "sdlc-e2e-workspace:e2e",
+      "python-3.12": "python:3.12.16-slim-trixie@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30",
+      "python-3.13": "python:3.13-slim-trixie@sha256:ae14d4ce8771606477a81446e7ef429edd6762305fc50c84507c1041fa8285d1"
+    }
+
+x-sdlc-service: &sdlc-service
+  image: sdlc-e2e-service:e2e
+  environment: *sdlc-env
+  volumes:
+    - ./.keys:/keys:ro
+  networks: [default]
+
+networks:
+  # no route out: only the two proxies are also on the default network
+  sdlc-e2e-sb-ws:
+    name: sdlc-e2e-sb-ws
+    internal: true
+  sdlc-e2e-sb-deps:
+    name: sdlc-e2e-sb-deps
+    internal: true
+  # the user's local model gateway (OpenAI-compatible) lives here; only fake-aegis joins it
+  llm:
+    name: ritesync-local_rs_egress
+    external: true
+
+volumes:
+  pgdata:
+  github-data:
+  deploy:
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sdlc
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: aegis_sdlc
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U sdlc -d aegis_sdlc"]
+      interval: 2s
+      timeout: 3s
+      retries: 40
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 40
+
+  migrate:
+    <<: *sdlc-service
+    command: ["migrate"]
+    restart: "no"
+    depends_on:
+      db: {condition: service_healthy}
+
+  sandbox-egress-ws:
+    build: {context: ../images/egress}
+    container_name: e2e-egress-ws
+    image: sdlc-e2e-egress:e2e
+    environment: {EGRESS_ALLOW: allow-ws.txt}
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [default, sdlc-e2e-sb-ws]
+
+  sandbox-egress-deps:
+    image: sdlc-e2e-egress:e2e
+    container_name: e2e-egress-deps
+    environment: {EGRESS_ALLOW: allow-deps.txt}
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: [sandbox-egress-ws]
+    networks: [default, sdlc-e2e-sb-deps]
+
+  sandboxd:
+    <<: *sdlc-service
+    container_name: e2e-sandboxd
+    command: ["sandboxd"]
+    environment: *sandbox-env
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add: ["0"]
+    depends_on: [sandbox-egress-ws, sandbox-egress-deps]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  sdlc-api:
+    <<: *sdlc-service
+    command: ["serve"]
+    ports: ["127.0.0.1:${PORT_SDLC}:8000"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+
+  # local-only live console API (no sign-in, loopback only); the Streamlit screen is console/streamlit_app.py
+  console:
+    <<: *sdlc-service
+    command: ["console", "--host", "0.0.0.0", "--port", "8095"]
+    environment:
+      <<: *sdlc-env
+      SDLC_CONSOLE_ENABLED: "true"
+      SDLC_CONSOLE_DEMO_AEGIS_URL: http://fake-aegis:9000
+      SDLC_CONSOLE_DEMO_GITHUB_URL: http://mock-github:9000
+    ports: ["127.0.0.1:${PORT_CONSOLE:-8095}:8095"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+
+  sdlc-worker:
+    <<: *sdlc-service
+    command: ["worker", "--concurrency", "3"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+      sandboxd: {condition: service_healthy}
+
+  sdlc-beat:
+    <<: *sdlc-service
+    command: ["beat"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+
+  # the command-line tool, for registering the client, repository and app profile (run with `run --rm cli ...`)
+  cli:
+    <<: *sdlc-service
+    profiles: ["tools"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+  public-api:
+    build: {context: ../../SDLC---PublicAPI/gateway}
+    image: sdlc-e2e-gateway:e2e
+    ports: ["127.0.0.1:${PORT_GATEWAY}:8080"]
+    environment:
+      PUBLIC_API_SERVICE_ID: public-api
+      PUBLIC_API_SIGNING_KEY_FILE: /keys/public-api.pem
+      PUBLIC_API_SIGNING_KEY_ID: public-api-1
+      PUBLIC_API_AEGIS_BASE_URL: http://fake-aegis:9000
+      PUBLIC_API_AEGIS_JWKS_URL: http://fake-aegis:9000/.well-known/jwks.json
+      PUBLIC_API_AEGIS_CLIENT_ID: aegis
+      PUBLIC_API_AEGIS_EVENTS_URL: http://fake-aegis:9000/api/v1/sdlc/events
+      PUBLIC_API_SDLC_BASE_URL: http://sdlc-api:8000
+      PUBLIC_API_SDLC_JWKS_URL: http://sdlc-api:8000/.well-known/jwks.json
+      PUBLIC_API_SDLC_SERVICE_ID: aegis-sdlc
+      PUBLIC_API_REDIS_URL: redis://redis:6379/1
+      PUBLIC_API_REPOSITORIES_FILE: /keys/repositories.json
+      PUBLIC_API_DAILY_PR_LIMIT: "20"
+    volumes: ["./.keys:/keys:ro"]
+    depends_on:
+      redis: {condition: service_healthy}
+
+  fake-aegis:
+    build: {context: ./fake-aegis}
+    image: sdlc-e2e-fake-aegis:e2e
+    ports: ["127.0.0.1:${PORT_AEGIS}:9000"]
+    environment:
+      AEGIS_KEY_FILE: /keys/aegis.pem
+      GATEWAY_URL: http://public-api:8080
+      DEMO_REPO: ${DEMO_REPO}
+      LLM_URL: http://llm-gateway:4000/v1/chat/completions
+      LLM_DUMP: /tmp/llm.jsonl
+      E2E_SCENARIO: ${E2E_SCENARIO:-code-fix}
+    volumes: ["./.keys:/keys:ro"]
+    networks: [default, llm]
+
+  mock-github:
+    build: {context: ./mock-github}
+    image: sdlc-e2e-mock-github:e2e
+    ports: ["127.0.0.1:${PORT_GITHUB}:9000"]
+    environment:
+      SEED_REPO: ${DEMO_REPO}
+      SEED_DIR: /seed
+    volumes:
+      - github-data:/data
+      - deploy:/deploy
+      - ${E2E_SEED_DIR:-./demo-app}:/seed:ro
+      - ./.keys/github.crt:/certs/github.crt:ro
+      - ./.keys/github.key:/certs/github.key:ro
+    networks:
+      default:
+        # the sandbox only clones from and pushes to https://github.com/...: inside this network that name is the mock
+        aliases: [github.com]
+
+  demo-app:
+    build: {context: ./demo-app-runner}
+    image: sdlc-e2e-demo-app-runner:e2e
+    ports: ["127.0.0.1:${PORT_APP}:8000"]
+    volumes: [deploy:/deploy]
+    depends_on: [mock-github]

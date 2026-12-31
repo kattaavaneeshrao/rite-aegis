@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "inform, investigate",
+    "implemented": true
+  },
+  "component": "Any",
+  "description": "An error or warning appeared in the logs that Sentinel has not seen before (or is suddenly much more frequent) and that no known fault explains.",
+  "item_id": "F36",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Sentinel",
+  "tier": "inform",
+  "title": "New log pattern",
+  "usual_fix": "Informational. Sentinel records it and the AI comments on it; it closes by itself when the pattern stops. If it keeps coming, it can become a new rule."
+}

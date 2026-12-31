@@ -1,0 +1,10 @@
+{
+  "attributes": {
+    "implemented": true,
+    "protective": true
+  },
+  "item_id": "A13",
+  "kind": "action",
+  "tier": "auto",
+  "title": "Maintenance pause"
+}

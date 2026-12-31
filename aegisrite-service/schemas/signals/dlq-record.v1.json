@@ -1,0 +1,60 @@
+{
+  "$defs": {
+    "JsonValue": {}
+  },
+  "additionalProperties": false,
+  "description": "A signal ingest refused. The stream carries on; this says what and why.",
+  "properties": {
+    "schema_version": {
+      "const": "1",
+      "default": "1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "stage": {
+      "const": "ingest",
+      "title": "Stage",
+      "type": "string"
+    },
+    "reason": {
+      "maxLength": 500,
+      "minLength": 1,
+      "title": "Reason",
+      "type": "string"
+    },
+    "source_topic": {
+      "minLength": 1,
+      "title": "Source Topic",
+      "type": "string"
+    },
+    "partition": {
+      "minimum": 0,
+      "title": "Partition",
+      "type": "integer"
+    },
+    "offset": {
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+    },
+    "event": {
+      "$ref": "#/$defs/JsonValue"
+    },
+    "at": {
+      "format": "date-time",
+      "title": "At",
+      "type": "string"
+    }
+  },
+  "required": [
+    "stage",
+    "reason",
+    "source_topic",
+    "partition",
+    "offset",
+    "event",
+    "at"
+  ],
+  "title": "DeadLetter",
+  "type": "object"
+}

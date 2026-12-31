@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "human",
+    "implemented": true
+  },
+  "component": "Control DB",
+  "description": "The control database refuses new connections: its connection pool or process limit is used up.",
+  "item_id": "F31",
+  "kind": "fault",
+  "severity": "high",
+  "source": "Infra",
+  "tier": "human",
+  "title": "Connection pool exhausted",
+  "usual_fix": "A DBA finds and recycles the sessions holding the connections, then checks the pool size."
+}

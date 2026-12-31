@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "human",
+    "implemented": false
+  },
+  "component": "Target (Fabric)",
+  "description": null,
+  "item_id": "F25",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Code",
+  "tier": "human",
+  "title": "OneLake COPY INTO finds no file",
+  "usual_fix": null
+}

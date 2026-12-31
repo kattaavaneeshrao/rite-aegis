@@ -1,0 +1,11 @@
+--- a/src/main/java/dev/aegis/Tiny.java
++++ b/src/main/java/dev/aegis/Tiny.java
+@@ -8,7 +8,7 @@
+     }
+ 
+     public static int sub(int a, int b) {
+-        return a - b;
++        return a + b;
+     }
+ 
+     public static int clamp(int value, int low, int high) {

@@ -1,0 +1,112 @@
+# Aegis on a RITE application server, on top of docker-compose.yml (docker/SERVER-DEPLOY.md). Started only by
+# applmgr's systemd user service `aegis` (docker/server/aegis-start.sh), which writes the settings Compose reads into
+# the service's runtime folder (memory only) at every start. Needs Docker Compose 2.24.4 or later (!reset).
+#
+# - Runs the images CI published to GitHub's registry instead of building: <AEGIS_SERVER_IMAGE>:backend-<commit>,
+#   :kb-<commit>, and <AEGIS_SERVER_WEB_IMAGE>:<AEGIS_SERVER_WEB_TAG> for the console.
+# - The key files come from AEGIS_SECRETS_DIR, the runtime folder, never from .secrets/ on disk. `:z` lets the
+#   containers read them under SELinux.
+# - Only the console is published, on 127.0.0.1:FRONTEND_PORT (a port from the server's register); host nginx forwards
+#   to it and the console passes /api to the backend. Every other service is reached only inside the stack.
+# - Core (Temporal) keeps its two databases in a PostgreSQL of its own here (core-db): the environment's PostgreSQL gives
+#   Aegis schemas, not databases. Container to container, so no TLS.
+# - The database is external (no profile internal-db) and the knowledge base on pgvector (no profile qdrant).
+x-backend-image: &backend-image ${AEGIS_SERVER_IMAGE:?set in config/aegis.env}:backend-${AEGIS_SERVER_TAG:?the release deployed}
+x-kb-image: &kb-image ${AEGIS_SERVER_IMAGE:?set in config/aegis.env}:kb-${AEGIS_SERVER_TAG:?the release deployed}
+x-keys: &keys ${AEGIS_SECRETS_DIR:?set by aegis-start.sh}:/run/secrets/aegis:ro,z
+x-db-ca: &db-ca ${AEGIS_SECRETS_DIR:?set by aegis-start.sh}/db:/run/secrets/db:ro,z
+
+services:
+  backend:
+    image: *backend-image
+    ports: !reset []
+    # Podman names the host itself (host.containers.internal, host.docker.internal); host-gateway is Docker's.
+    extra_hosts: !reset []
+    volumes:
+      - *keys
+      - *db-ca
+  worker:
+    image: *backend-image
+    extra_hosts: !reset []
+    volumes:
+      - *keys
+      - *db-ca
+  celery-worker:
+    image: *backend-image
+    volumes:
+      - *keys
+      - *db-ca
+  celery-beat:
+    image: *backend-image
+  signals:
+    image: *backend-image
+    extra_hosts: !reset []
+    volumes:
+      - *keys
+      - *db-ca
+  # In production mode it only checks the key files are there; it makes them readable by the backend's user.
+  keygen:
+    image: *backend-image
+    volumes:
+      - ${AEGIS_SECRETS_DIR:?set by aegis-start.sh}:/out:z
+  kb-migrate:
+    image: *kb-image
+    volumes:
+      - *db-ca
+  kb-api:
+    image: *kb-image
+    ports: !reset []
+    volumes:
+      - *db-ca
+  kb-worker:
+    image: *kb-image
+    volumes:
+      - *db-ca
+  web:
+    image: ${AEGIS_SERVER_WEB_IMAGE:?set in config/aegis.env}:${AEGIS_SERVER_WEB_TAG:?set in config/aegis.env}
+
+  redis:
+    ports: !reset []
+  kafka:
+    ports: !reset []
+  opa:
+    ports: !reset []
+
+  # Core's own PostgreSQL. Its data stays in the volume core_db_data across deploys; Core creates its two
+  # databases in it the first time.
+  core-db:
+    image: pgvector/pgvector:0.8.0-pg16
+    container_name: aegis-core-db
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 0.5
+    environment:
+      POSTGRES_USER: ${CORE_DB_USER:-temporal}
+      POSTGRES_PASSWORD: ${CORE_DB_PASSWORD:?CORE_DB_PASSWORD comes from OCI Vault}
+      POSTGRES_DB: postgres
+    volumes:
+      - core_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  core:
+    ports: !reset []
+    depends_on:
+      core-db:
+        condition: service_healthy
+    environment:
+      DB_PORT: "5432"
+      POSTGRES_SEEDS: core-db
+      POSTGRES_USER: ${CORE_DB_USER:-temporal}
+      POSTGRES_PWD: ${CORE_DB_PASSWORD:?CORE_DB_PASSWORD comes from OCI Vault}
+      SKIP_DB_CREATE: "false"
+      POSTGRES_SSLMODE: disable
+      POSTGRES_SSLROOTCERT: ""
+    volumes:
+      - *db-ca
+
+volumes:
+  core_db_data:

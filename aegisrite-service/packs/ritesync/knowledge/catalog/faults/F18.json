@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "approve",
+    "implemented": true
+  },
+  "component": "SFTP staging",
+  "description": "The loader received a file that ends in the middle (unexpected end of file, or an interrupted transfer). Sentinel sees this from the error text; it cannot yet compare the file with the line count BI Publisher reported.",
+  "item_id": "F18",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Blueprint F8",
+  "tier": "approve",
+  "title": "File cut off mid-transfer",
+  "usual_fix": "Re-sync the affected window so the file is extracted and transferred again (with approval)."
+}

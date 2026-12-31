@@ -1,0 +1,24 @@
+{{- /*
+  The gateway's Redis answers the gateway only. The gateway itself is the way in: Aegis's pods call
+  it across namespaces, and the host's nginx through its NodePort, so its ingress is left open.
+  Every pod of this chart reads OCI Vault (the instance metadata service signs it in as the server),
+  so egress is not restricted. k3s enforces NetworkPolicy itself.
+*/ -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: public-api-redis-ingress
+  labels:
+    {{- include "gw.labels" (dict "ctx" $ "name" "network") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gw.selector" (dict "ctx" $ "name" "public-api-redis") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "gw.selector" (dict "ctx" $ "name" "public-api") | nindent 14 }}
+      ports:
+        - port: 6379

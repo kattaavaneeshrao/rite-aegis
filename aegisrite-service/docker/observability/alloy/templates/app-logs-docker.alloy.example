@@ -1,0 +1,96 @@
+// Template: ship the logs of a product that runs as a Docker Compose project. To onboard one:
+//   1. copy this file into ../config.d/ as NN-logs-<product>.alloy (the ".example" suffix removed)
+//   2. replace every <PLACEHOLDER>; <PRODUCT> becomes part of component names, so use letters, digits and
+//      underscores only (ritesync, not rite-sync). <JOB> is only a label value and may contain hyphens.
+//   3. reload Alloy: `curl -X POST http://127.0.0.1:12345/-/reload`. Changing a mounted file does not make
+//      `docker compose up -d alloy` recreate the container, so that command alone will not pick it up.
+//
+// Alloy reads the containers through the Docker API: the socket is mounted into Alloy (docker-compose.yml) and
+// nothing changes in the product's own compose file. Only running containers are tailed; one-shot jobs that have
+// already exited are not.
+//
+// Labels that reach Loki: product, job, env, component (the compose service), source=docker, level.
+// `job` is what the organization's Loki and Grafana use to select an application; keep it if you ship there.
+//
+// Per-application answers you need first (see docs/observability.md, "Onboarding an application"):
+//   the compose project name (`docker compose ls`), the product / env / job names, and whether the services'
+//   log lines carry a level. Check a few lines of each service with `docker logs --tail 3 <container>`.
+
+discovery.docker "<PRODUCT>" {
+  host = "unix:///var/run/docker.sock"
+
+  filter {
+    name   = "label"
+    values = ["com.docker.compose.project=<COMPOSE_PROJECT, e.g. ritesync-local>"]
+  }
+}
+
+discovery.relabel "<PRODUCT>" {
+  targets = discovery.docker.<PRODUCT>.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "component"
+  }
+  rule {
+    target_label = "product"
+    replacement  = "<PRODUCT_LABEL, e.g. ritesync>"
+  }
+  rule {
+    target_label = "job"
+    replacement  = "<JOB, e.g. rite-sync>"
+  }
+  rule {
+    target_label = "env"
+    replacement  = sys.env("AEGIS_ENV")   // set AEGIS_ENV in .env: LOCAL_STACK locally, dev / prod when shipping to an org Loki
+  }
+  rule {
+    target_label = "source"
+    replacement  = "docker"
+  }
+}
+
+loki.source.docker "<PRODUCT>" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.<PRODUCT>.output
+  forward_to = [loki.process.<PRODUCT>.receiver]
+}
+
+loki.process "<PRODUCT>" {
+  // every line ends in loki.process.redact (defined in 00-base.alloy): nothing is stored unredacted
+  forward_to = [loki.process.redact.receiver]
+
+  // The timestamp is Docker's own. Do not parse the one in the text: lines usually carry no timezone.
+
+  // Services that log stack traces over several lines: keep a trace together with the line that starts it.
+  // Delete this block if none do. Never apply it to services whose lines do not start with a date (nginx,
+  // databases): their lines would never match `firstline` and would be held back.
+  stage.match {
+    selector = "{component=~\"<JAVA-STYLE SERVICES, e.g. backend|loader>\"}"
+
+    stage.multiline {
+      firstline     = "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}"
+      max_wait_time = "3s"
+    }
+  }
+
+  // Level extraction. Each stage only fires when its pattern matches, so formats can be mixed in one project.
+  // "2026-10-12 17:40:48,695 INFO werkzeug: ..."   "2026-10-12 17:40:47 INFO  Main:86 ..."
+  // "2026-10-12 17:40:25.811 ERROR 1 --- [...]"    "[2026-10-12 16:57:09,741] INFO [Snapshot ..."
+  stage.regex {
+    expression = "^\\[?\\d{4}-\\d{2}-\\d{2}[ T][\\d:,.]+\\]?\\s+(?P<level>[A-Za-z]{4,8})\\b"
+  }
+  // "INFO:werkzeug:127.0.0.1 ..."   (Flask's default format)
+  stage.regex {
+    expression = "^(?P<level>DEBUG|INFO|WARNING|ERROR|CRITICAL):[\\w.]+:"
+  }
+  // lowercase and map to the shared scale debug | info | warn | error | fatal
+  stage.template {
+    source   = "level"
+    template = "{{ $l := ToLower .Value }}{{ if eq $l \"warning\" }}warn{{ else if eq $l \"critical\" }}fatal{{ else if eq $l \"severe\" }}error{{ else }}{{ $l }}{{ end }}"
+  }
+  // lines with no level in them (nginx access logs, database logs) simply get no level label
+  stage.labels {
+    values = { level = "" }
+  }
+}

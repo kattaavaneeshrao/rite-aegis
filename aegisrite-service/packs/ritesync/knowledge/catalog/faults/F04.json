@@ -1,0 +1,45 @@
+{
+  "action_plan": [
+    {
+      "code": "A02",
+      "parameters": {
+        "object": "{xdm_object}",
+        "table": "{entity}"
+      }
+    },
+    {
+      "code": "A03",
+      "parameters": {
+        "table": "{entity}"
+      }
+    }
+  ],
+  "attributes": {
+    "allowed_tiers": "auto, approve",
+    "implemented": true
+  },
+  "component": "Fusion BIP",
+  "description": "A data model (.xdm) from an earlier run was left in the service account's BI Publisher catalogue, so creating the new one failed with \"already exists\".",
+  "detection": {
+    "enabled": true,
+    "entity": "entity_id",
+    "grouping_window_seconds": 900,
+    "match": {
+      "level": [
+        "error"
+      ],
+      "message_regex": "(?i)executeCreateObject Failure:? due to object \\[(?:.*/)?(?P<xdm_object>[^/\\]]+\\.xd[mo])\\] already exists"
+    },
+    "threshold": {
+      "count": 1,
+      "within_seconds": 60
+    }
+  },
+  "item_id": "F04",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Runbook R3",
+  "tier": "auto",
+  "title": "Leftover data model: \".xdm already exists\"",
+  "usual_fix": "Delete that exact .xdm/.xdo, then run an initial load of the table; large tables (over 1 million rows in Fusion) need approval first (runbook R3)."
+}

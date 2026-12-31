@@ -1,0 +1,8 @@
+# Core (Temporal) dynamic configuration for LOCAL_STACK, from Temporal's PostgreSQL example.
+# Workflow ids such as incident:RITESYNC:LOCAL_STACK:F01:<entity> must stay within this limit.
+limit.maxIDLength:
+  - value: 255
+    constraints: {}
+system.forceSearchAttributesCacheRefreshOnRead:
+  - value: true # Local development only; never turn this on in production.
+    constraints: {}

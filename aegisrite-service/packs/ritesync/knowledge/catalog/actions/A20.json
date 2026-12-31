@@ -1,0 +1,10 @@
+{
+  "attributes": {
+    "implemented": true,
+    "protective": false
+  },
+  "item_id": "A20",
+  "kind": "action",
+  "tier": "approve",
+  "title": "Run a reviewed script"
+}

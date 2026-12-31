@@ -1,0 +1,10 @@
+{
+  "attributes": {
+    "implemented": true,
+    "protective": false
+  },
+  "item_id": "A14",
+  "kind": "action",
+  "tier": "auto",
+  "title": "Fix load-type spelling"
+}

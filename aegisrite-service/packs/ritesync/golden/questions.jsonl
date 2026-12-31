@@ -1,0 +1,44 @@
+# RiteSync golden questions: each lists the documents that answer it (external refs).
+# 30 answerable + 4 unanswerable, and 6 similar-incident cases against the seeded fixes (story 20).
+# The TRD gate wants 50+ per product before release; grow this set from real thumbs-up/down
+# feedback and resolved incidents (TRD 10.6).
+{"id": "q-f01", "question": "Fusion BI Publisher gave a 502 for one table's extract. What should we do?", "relevant": ["catalog:F01", "fault-runbook.md"]}
+{"id": "q-f02", "question": "Lots of tables fail at the same time with 502 or 503 and the Fusion login check also fails. Is Fusion down?", "relevant": ["catalog:F02", "fault-runbook.md"]}
+{"id": "q-f03", "question": "The extractor logs validateSession Failure when it creates the data model. What does that mean?", "relevant": ["catalog:F03", "fault-runbook.md"]}
+{"id": "q-f04", "question": "Creating the BIP data model fails because the .xdm already exists in the catalogue. How do we clear it?", "relevant": ["catalog:F04", "fault-runbook.md"]}
+{"id": "q-f05", "question": "The WMS source returned a 404 for the CSV file the extractor asked for", "relevant": ["catalog:F05", "fault-runbook.md"]}
+{"id": "q-f06", "question": "BI Publisher is busy and refused the request because the thread limit is reached. How long should we wait before re-queuing?", "relevant": ["catalog:F06", "fault-runbook.md"]}
+{"id": "q-f08", "question": "A table has not been extracted within its sync frequency. What do we do about an overdue table?", "relevant": ["catalog:F08", "fault-runbook.md"]}
+{"id": "q-f09", "question": "A table has been in Processing far longer than normal and the extractor wrote no log line for it", "relevant": ["catalog:F09", "fault-runbook.md"]}
+{"id": "q-f11", "question": "REQUEST_TYPE was written as InitialLoad so the table is never picked up. Why?", "relevant": ["catalog:F11", "fault-runbook.md"]}
+{"id": "q-f12", "question": "Kafka or ZooKeeper is stopped so extracted files are not being loaded. In what order do we restart them?", "relevant": ["catalog:F12", "fault-runbook.md"]}
+{"id": "q-f13", "question": "Kafka consumer lag keeps growing and does not come down. What should an engineer check?", "relevant": ["catalog:F13", "fault-runbook.md"]}
+{"id": "q-f14", "question": "The load message was published but the loader never consumed it, and the table sits in EXTRACTIONCOMPLETED with an UNPROCESSED load row", "relevant": ["catalog:F14", "fault-runbook.md"]}
+{"id": "q-f16", "question": "The SFTP staging filesystem is at 80 percent. What may we purge?", "relevant": ["catalog:F16", "fault-runbook.md"]}
+{"id": "q-f18", "question": "The loader received a file that ends in the middle: unexpected end of file", "relevant": ["catalog:F18", "fault-runbook.md"]}
+{"id": "q-f19", "question": "The MSSQL target rejects the insert with Incorrect syntax near a comma. Why does that happen?", "relevant": ["catalog:F19", "fault-runbook.md"]}
+{"id": "q-f20", "question": "The target rejected rows because of duplicate primary keys. How do we repair them?", "relevant": ["catalog:F20", "fault-runbook.md"]}
+{"id": "q-f21", "question": "There are duplicate ROW_ID rows in the target table", "relevant": ["catalog:F21", "fault-runbook.md"]}
+{"id": "q-f22", "question": "The loader failed with an error that matches no known rule. Who decides what to do?", "relevant": ["catalog:F22", "fault-runbook.md"]}
+{"id": "q-f23", "question": "ORA-12899 value too large for column after the source schema changed. What is the fix?", "relevant": ["catalog:F23", "fault-runbook.md"]}
+{"id": "q-f27", "question": "A reconciliation scan found rows in Fusion that are missing from the target", "relevant": ["catalog:F27", "fault-runbook.md"]}
+{"id": "q-f28", "question": "Rows that were deleted at the source are still in the target. Can Aegis remove them?", "relevant": ["catalog:F28", "fault-runbook.md"]}
+{"id": "q-f29", "question": "The same table keeps failing at the same watermark. Why should we stop retrying?", "relevant": ["catalog:F29", "fault-runbook.md"]}
+{"id": "q-f30", "question": "The control database is unreachable or the archive log area is full, ORA-00257", "relevant": ["catalog:F30", "fault-runbook.md"]}
+{"id": "q-f31", "question": "The control database refuses new connections because the connection pool is used up", "relevant": ["catalog:F31", "fault-runbook.md"]}
+{"id": "q-f36", "question": "A new error pattern appeared in the logs that none of the known faults explain", "relevant": ["catalog:F36", "fault-runbook.md"]}
+{"id": "q-f37", "question": "Aegis cannot read one of its sources, a log file or the control database", "relevant": ["catalog:F37", "fault-runbook.md"]}
+{"id": "q-none-1", "question": "How do I bake sourdough bread with rye flour?", "unanswerable": true}
+{"id": "q-none-2", "question": "What is on the cafeteria menu this Friday?", "unanswerable": true}
+{"id": "q-none-3", "question": "Which GPU driver version should I install on my gaming laptop?", "unanswerable": true}
+{"id": "q-none-4", "question": "Who won the football world cup in 1998?", "unanswerable": true}
+{"id": "q-f10", "question": "A report has an incremental issue that re-queues don't fix. Who fixes it?", "relevant": ["catalog:F10", "fault-runbook.md"]}
+{"id": "q-doc-xdm", "question": "Where do I delete the leftover 2404_0.xdm data model before reloading the table?", "relevant": ["catalog:F04", "fault-runbook.md", "fix:seed-f04-stallion-prod-2404", "fix:seed-f04-summit-prod-2404", "fix:seed-f04-sunrun-dev-2404"]}
+{"id": "q-doc-attribute2", "question": "Is there another way to fix duplicates by primary key than rewinding EXTRACTION_TIME?", "relevant": ["catalog:F20", "fault-runbook.md", "fix:seed-f20-summit-prod-attribute2"]}
+{"id": "q-doc-order-by", "question": "The table has no ROW_ID or primary key for ORDER_BY. How do we stop the incorrect syntax error?", "relevant": ["catalog:F19", "fault-runbook.md", "fix:seed-f19-sunrun-erp-no-key"]}
+{"type": "similar", "id": "s-f01", "rule_id": "F01", "error_text": "502 Error: Bad Gateway", "expected": ["fix:seed-f01-stallion-prod-1946", "fix:seed-f01-summit-prod-1946", "fix:seed-f01-sunrun-dev"]}
+{"type": "similar", "id": "s-f03", "rule_id": "F03", "error_text": "validateSession Failure: due to invalid BIPSessionToken", "expected": ["fix:seed-f03-stallion-prod", "fix:seed-f03-sunrun-dev"]}
+{"type": "similar", "id": "s-f04", "rule_id": "F04", "error_text": "executeCreateObject Failure: due to object [/~[user]/ConverRiteTest/2410_0.xdm] already exists.", "expected": ["fix:seed-f04-stallion-prod-2404", "fix:seed-f04-summit-prod-2404", "fix:seed-f04-sunrun-dev-2404"]}
+{"type": "similar", "id": "s-f05", "rule_id": "F05", "error_text": "Error while connecting to get CSV file from WSM source. Status code: 404", "expected": ["fix:seed-f05-sunrun-wms"]}
+{"type": "similar", "id": "s-f19", "rule_id": "F19", "error_text": "Error While Insert Into Target Instance: Incorrect syntax near ','.", "expected": ["fix:seed-f19-stallion-prod", "fix:seed-f19-summit-dev", "fix:seed-f19-sunrun-erp-no-key"]}
+{"type": "similar", "id": "s-f20", "rule_id": "F20", "error_text": "The following tables have duplicates:", "expected": ["fix:seed-f20-stallion-prod-rewind", "fix:seed-f20-summit-prod-attribute2"]}

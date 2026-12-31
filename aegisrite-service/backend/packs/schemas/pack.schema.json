@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Aegis product pack",
+  "description": "pack.yaml and actions.yaml of one product pack, with its rules from the knowledge-base fault catalog (decision G5), combined.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["product", "version", "rules", "actions"],
+  "properties": {
+    "product": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{1,31}$"},
+    "version": {"type": "string", "minLength": 1, "maxLength": 32},
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code", "name", "component", "signature", "default_tier", "default_priority",
+          "grouping_window_seconds", "action", "enabled"
+        ],
+        "properties": {
+          "code": {"type": "string", "pattern": "^F[0-9]{2,3}$"},
+          "name": {"type": "string", "minLength": 1, "maxLength": 128},
+          "component": {"type": "string", "minLength": 1, "maxLength": 64},
+          "signature": {"type": "string", "minLength": 1},
+          "default_tier": {"enum": ["auto", "approve", "human", "investigate"]},
+          "default_priority": {"enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW"]},
+          "grouping_window_seconds": {"type": "integer", "minimum": 60},
+          "action": {"type": ["string", "null"], "pattern": "^A[0-9]{2,3}$"},
+          "action_parameters": {
+            "description": "How to fill the action's parameters. Strings may use {entity}, {product}, {environment} and {rule}.",
+            "type": ["object", "null"],
+            "additionalProperties": {"type": "string"}
+          },
+          "action_plan": {
+            "description": "The fault's ordered fix under one approval (decision G22). Parameters may also use the named groups of the rule's message_regex.",
+            "type": ["array", "null"],
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["code", "parameters"],
+              "properties": {
+                "code": {"type": "string", "pattern": "^A[0-9]{2,3}$"},
+                "parameters": {"type": "object", "additionalProperties": {"type": "string"}}
+              }
+            }
+          },
+          "enabled": {"type": "boolean"},
+          "detection": {
+            "description": "The rule's conditions, from the knowledge-base fault catalog (decision G5); checked in full by app.schemas.rule_detection.",
+            "type": "object"
+          }
+        }
+      }
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code", "name", "description", "preview", "endpoint_path", "parameters_schema",
+          "precondition", "verification", "rollback", "affected_systems", "affects", "enabled"
+        ],
+        "properties": {
+          "code": {"type": "string", "pattern": "^A[0-9]{2,3}$"},
+          "name": {"type": "string", "minLength": 1, "maxLength": 128},
+          "description": {"type": "string", "minLength": 1},
+          "preview": {
+            "description": "The call in words, shown on the approval: {param}, or {param|text} for when it isn't given.",
+            "type": "string",
+            "minLength": 1
+          },
+          "endpoint_path": {"type": "string", "pattern": "^/aegis/actions/A[0-9]{2,3}$"},
+          "parameters_schema": {"type": "object"},
+          "precondition": {"type": "string", "minLength": 1},
+          "verification": {"type": "string", "minLength": 1},
+          "rollback": {"type": "string", "minLength": 1},
+          "affected_systems": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "affects": {
+            "description": "The kinds of box on the System Map the action changes (story M-09).",
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {"enum": ["frontend", "backend", "app", "database", "bus", "sftp", "saas"]}
+          },
+          "enabled": {"type": "boolean"}
+        }
+      }
+    }
+  }
+}

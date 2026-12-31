@@ -1,0 +1,52 @@
+{{- /*
+  Before an upgrade changes anything, a short Job reads every secret this release needs from OCI
+  Vault (into its own memory, then gone): a missing one, or one the server may not read, fails the
+  deploy at once, naming the secret in this Job's log, instead of as a pod that never starts and a
+  Helm timeout. Also on the first install: the deploy job writes the registry login before Helm runs.
+*/ -}}
+{{- $v := .Values.settings.vault }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vault-check
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "vault-check") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        {{- include "aegis.labels" (dict "ctx" $ "name" "vault-check") | nindent 8 }}
+        {{- include "aegis.vaultLabel" . | nindent 8 }}
+    spec:
+      {{- include "aegis.podCommon" . | nindent 6 }}
+      restartPolicy: Never
+      securityContext:
+        {{- include "aegis.podSecurity" . | nindent 8 }}
+      containers:
+        - name: vault-check
+          image: {{ include "aegis.image" (dict "ctx" $ "component" "backend") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # no command after it: it reads the secrets, writes them to memory and stops
+          command: ["aegis-vault-start"]
+          env:
+            # inline, not the aegis-vault ConfigMap: the hook runs before this release's objects
+            - { name: OCI_VAULT_OCID, value: {{ $v.ocid | quote }} }
+            - { name: OCI_SECRET_PREFIX, value: {{ $v.prefix | default "" | quote }} }
+            - { name: OCI_REGION, value: {{ $v.region | default "" | quote }} }
+            - name: VAULT_FILES
+              value: {{ $files := list }}{{ range $v.names }}{{ $files = append $files (printf "/run/vault/%s=%s" . .) }}{{ end }}{{ join " " $files | quote }}
+          securityContext:
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          volumeMounts:
+            - name: vault
+              mountPath: /run/vault
+      volumes:
+        {{- include "aegis.vaultVolume" "vault" | nindent 8 }}

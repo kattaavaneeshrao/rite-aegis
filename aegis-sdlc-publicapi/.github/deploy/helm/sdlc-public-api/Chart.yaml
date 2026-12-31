@@ -1,0 +1,6 @@
+apiVersion: v2
+name: sdlc-public-api
+description: The SDLC public API (the gateway between Aegis and the SDLC service) and its Redis, in the namespace sdlc.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

@@ -1,0 +1,23 @@
+# gitleaks: every default rule, minus the places that hold made-up secrets on purpose.
+#
+# The redaction, secret-scrubbing, sign-in and sandbox tests must feed the code secret-shaped strings
+# (AWS's documented EXAMPLEKEY, "pw-1234-secret", keys generated in the test) to prove they are masked or
+# refused; the sample observability app and the mocks emit fake ones for the same reason. None is a
+# credential to anything. Reviewed against SecureRite's scan of 16 Dec 2026 (aegisrite-service@5b726281c433).
+# Real secrets live only in OCI Vault: never add a path here to make a real one pass.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test fixtures, sample apps and mocks: made-up secrets by design"
+paths = [
+  '''^backend/tests/''',
+  '''^services/[^/]+/tests/''',
+  '''^sdk/[^/]+/tests/''',
+  '''^mocks/''',
+  '''^testkit/''',
+  '''^(deploy|docker)/observability/sample-app/''',
+  # Red-team repros of the SDLC service (synthetic keys), in the history only: the folder is no longer tracked.
+  '''^project-management/''',
+]

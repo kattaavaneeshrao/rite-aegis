@@ -1,0 +1,250 @@
+# LOCAL_STACK for the Aegis knowledge service (TRD 20.3): everything runs in Docker, no external
+# dependencies. From the repository root:
+#
+#     cp docker/kb/.env.example docker/kb/.env      # then edit the secrets
+#     docker compose -f docker/kb/docker-compose.yml --env-file docker/kb/.env up -d --build
+#     docker compose -f docker/kb/docker-compose.yml exec api aegis-kb load-pack /packs/ritesync --product-id <uuid> --eval
+#
+# CPU only (the target servers have no GPU). The embedding model (bge-m3) runs on CPU through Text Embeddings
+# Inference (TEI): nothing leaves this machine. The cross-encoder reranker is OFF by default because on CPU it costs
+# ~1.5-2 s per passage; retrieval then judges relevance by dense similarity (calibrate with `aegis-kb calibrate`).
+# To try the reranker anyway:  AEGIS_KB_RERANK_ENABLED=true  and add `rerank` to COMPOSE_PROFILES in .env.
+
+name: aegis-kb
+
+x-kb-env: &kb-env
+  AEGIS_KB_ENV: ${AEGIS_KB_ENV:-local}
+  AEGIS_KB_LOG_LEVEL: ${AEGIS_KB_LOG_LEVEL:-INFO}
+  AEGIS_KB_DATABASE_URL: postgresql+asyncpg://aegis_kb:${AEGIS_KB_DB_PASSWORD}@postgres:5432/aegis
+  AEGIS_KB_MIGRATION_DATABASE_URL: postgresql+asyncpg://aegis:${AEGIS_PG_OWNER_PASSWORD}@postgres:5432/aegis
+  # Which part runs is decided here, from the .env file (see docker/kb/.env.example and `aegis-kb providers`).
+  # The URLs default to the containers in this file; point them at a hosted or existing service to use that instead.
+  AEGIS_KB_PLUGINS: ${AEGIS_KB_PLUGINS:-}
+  AEGIS_KB_VECTOR_BACKEND: ${AEGIS_KB_VECTOR_BACKEND:-qdrant}
+  AEGIS_KB_VECTOR_OPTIONS: ${AEGIS_KB_VECTOR_OPTIONS:-}
+  AEGIS_KB_QDRANT_URL: ${AEGIS_KB_QDRANT_URL:-http://qdrant:6333}
+  AEGIS_KB_QDRANT_API_KEY: ${AEGIS_KB_QDRANT_API_KEY:-}
+  AEGIS_KB_VECTOR_URL: ${AEGIS_KB_VECTOR_URL:-}
+  AEGIS_KB_VECTOR_API_KEY: ${AEGIS_KB_VECTOR_API_KEY:-}
+  AEGIS_KB_VECTOR_USERNAME: ${AEGIS_KB_VECTOR_USERNAME:-}
+  AEGIS_KB_VECTOR_PASSWORD: ${AEGIS_KB_VECTOR_PASSWORD:-}
+  AEGIS_KB_VECTOR_INDEX: ${AEGIS_KB_VECTOR_INDEX:-kb_chunks}
+  AEGIS_KB_PGVECTOR_URL: ${AEGIS_KB_PGVECTOR_URL:-}
+  AEGIS_KB_PGVECTOR_SCHEMA: ${AEGIS_KB_PGVECTOR_SCHEMA:-kb_vectors}
+  AEGIS_KB_PGVECTOR_TABLE: ${AEGIS_KB_PGVECTOR_TABLE:-kb_chunks}
+  AEGIS_KB_EMBED_BACKEND: ${AEGIS_KB_EMBED_BACKEND:-tei}
+  AEGIS_KB_EMBED_URL: ${AEGIS_KB_EMBED_URL:-http://embed:80}
+  AEGIS_KB_EMBED_API_KEY: ${AEGIS_KB_EMBED_API_KEY:-}
+  AEGIS_KB_EMBED_OPTIONS: ${AEGIS_KB_EMBED_OPTIONS:-}
+  AEGIS_KB_EMBED_QUERY_OPTIONS: ${AEGIS_KB_EMBED_QUERY_OPTIONS:-}
+  AEGIS_KB_EMBED_MODEL: ${AEGIS_KB_EMBED_MODEL:-BAAI/bge-m3}
+  AEGIS_KB_EMBED_VERSION: ${AEGIS_KB_EMBED_VERSION:-1}
+  AEGIS_KB_EMBED_DIM: ${AEGIS_KB_EMBED_DIM:-} # empty: 1024 for tei, asked of the model for every other provider
+  AEGIS_KB_EMBED_BATCH_SIZE: ${AEGIS_KB_EMBED_BATCH_SIZE:-64}
+  AEGIS_KB_EMBED_QUERY_TEMPLATE: ${AEGIS_KB_EMBED_QUERY_TEMPLATE:-{query}}
+  AEGIS_KB_RERANK_ENABLED: ${AEGIS_KB_RERANK_ENABLED:-false}
+  AEGIS_KB_RERANK_BACKEND: ${AEGIS_KB_RERANK_BACKEND:-tei}
+  AEGIS_KB_RERANK_URL: ${AEGIS_KB_RERANK_URL:-http://rerank:80}
+  AEGIS_KB_RERANK_API_KEY: ${AEGIS_KB_RERANK_API_KEY:-}
+  AEGIS_KB_RERANK_OPTIONS: ${AEGIS_KB_RERANK_OPTIONS:-}
+  AEGIS_KB_RERANK_MODEL: ${AEGIS_KB_RERANK_MODEL:-BAAI/bge-reranker-v2-m3}
+  AEGIS_KB_OBJECT_BACKEND: ${AEGIS_KB_OBJECT_BACKEND:-local}
+  AEGIS_KB_S3_ENDPOINT_URL: ${AEGIS_KB_S3_ENDPOINT_URL:-}
+  AEGIS_KB_S3_BUCKET: ${AEGIS_KB_S3_BUCKET:-aegis-kb-raw}
+  AEGIS_KB_S3_ACCESS_KEY: ${AEGIS_KB_S3_ACCESS_KEY:-}
+  AEGIS_KB_S3_SECRET_KEY: ${AEGIS_KB_S3_SECRET_KEY:-}
+  AEGIS_KB_S3_REGION: ${AEGIS_KB_S3_REGION:-us-east-1}
+  AEGIS_KB_MIN_DENSE_SCORE: ${AEGIS_KB_MIN_DENSE_SCORE:-0.45}
+  AEGIS_KB_JWT_SECRET: ${AEGIS_KB_JWT_SECRET}
+  AEGIS_KB_WEBHOOK_SECRET: ${AEGIS_KB_WEBHOOK_SECRET:-}
+  AEGIS_KB_FS_ALLOWED_ROOTS: '["/data/knowledge","/packs"]'
+  AEGIS_KB_VOCABULARY_PATH: ${AEGIS_KB_VOCABULARY_PATH-/packs/ritesync/vocabulary.yaml} # the SAMPLE pack's query vocabulary; set it empty (VAR=) to turn it off, or point it at yours
+
+x-kb-volumes: &kb-volumes
+  - kb-objects:/data/objects
+  - ../../packs:/packs:ro
+  - ${AEGIS_KB_KNOWLEDGE_DIR:-./knowledge}:/data/knowledge:ro
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.0-pg16 # PostgreSQL 16 with the vector extension (AEGIS_KB_VECTOR_BACKEND=pgvector)
+    environment:
+      POSTGRES_USER: aegis
+      POSTGRES_PASSWORD: ${AEGIS_PG_OWNER_PASSWORD}
+      POSTGRES_DB: aegis
+      AEGIS_KB_DB_PASSWORD: ${AEGIS_KB_DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    ports: ["127.0.0.1:${AEGIS_PG_PORT:-5432}:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aegis -d aegis"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  qdrant:
+    profiles: ["qdrant"] # only when AEGIS_KB_VECTOR_BACKEND=qdrant (see COMPOSE_PROFILES in .env.example)
+    image: qdrant/qdrant:v1.19.1
+    volumes:
+      - qdrant-data:/qdrant/storage
+    ports: ["127.0.0.1:${AEGIS_QDRANT_PORT:-6333}:6333"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  # Elasticsearch and OpenSearch as vector stores (AEGIS_KB_VECTOR_BACKEND=elasticsearch | opensearch, with
+  # AEGIS_KB_VECTOR_URL=http://elasticsearch:9200 or http://opensearch:9200). LOCAL USE ONLY: security is switched off so
+  # the stack needs no certificates. In production use a secured cluster or a managed service (see the .env.example).
+  elasticsearch:
+    profiles: ["elasticsearch"]
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    mem_limit: ${AEGIS_ES_MEM:-1536m}
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    ports: ["127.0.0.1:${AEGIS_ES_PORT:-9200}:9200"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 8s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  opensearch:
+    profiles: ["opensearch"]
+    image: opensearchproject/opensearch:2.19.6
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+    mem_limit: ${AEGIS_OS_MEM:-1536m}
+    ulimits:
+      memlock: {soft: -1, hard: -1}
+    volumes:
+      - os-data:/usr/share/opensearch/data
+    ports: ["127.0.0.1:${AEGIS_OS_PORT:-9201}:9200"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 8s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  embed:
+    profiles: ["tei"] # only when AEGIS_KB_EMBED_BACKEND=tei
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.9
+    # --max-batch-tokens (default 16,384) also caps the longest request, and TEI warms up for that length, so the
+    # default needs gigabytes of attention memory (the reranker alone took ~9 GB and OOM-killed its neighbour).
+    # Chunks are at most ~800 tokens, so 2,048 is plenty.
+    command: ["--model-id", "${AEGIS_KB_EMBED_MODEL:-BAAI/bge-m3}", "--auto-truncate", "--max-client-batch-size", "64", "--max-batch-tokens", "2048"]
+    mem_limit: ${AEGIS_EMBED_MEM:-6g}
+    volumes:
+      - hf-cache:/data
+    ports: ["127.0.0.1:${AEGIS_EMBED_PORT:-8081}:80"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/80' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 60        # the first start downloads the model (~2 GB for bge-m3)
+      start_period: 30s
+    restart: unless-stopped
+
+  rerank:
+    profiles: ["rerank"] # optional, see the header: slow on CPU
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.9
+    command: ["--model-id", "${AEGIS_KB_RERANK_MODEL:-BAAI/bge-reranker-v2-m3}", "--auto-truncate", "--max-client-batch-size", "64", "--max-batch-tokens", "2048"]
+    mem_limit: ${AEGIS_RERANK_MEM:-5g}
+    volumes:
+      - hf-cache:/data
+    ports: ["127.0.0.1:${AEGIS_RERANK_PORT:-8082}:80"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/80' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 60
+      start_period: 30s
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: ../../services/kb
+      args:
+        UV_EXTRAS: ${AEGIS_KB_BUILD_EXTRAS:-} # e.g. --extra local, for the in-process embedder
+      # the shared redaction library (decision G3)
+      additional_contexts:
+        redaction: ../../sdk/redaction
+        vaultstart: ../../sdk/vault-start # the start command that reads secrets from OCI Vault
+    image: aegis-kb:local
+    command: ["migrate"]
+    healthcheck:
+      disable: true
+    environment: *kb-env
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: "no"
+
+  api:
+    build:
+      context: ../../services/kb
+      args:
+        UV_EXTRAS: ${AEGIS_KB_BUILD_EXTRAS:-} # e.g. --extra local, for the in-process embedder
+      # the shared redaction library (decision G3)
+      additional_contexts:
+        redaction: ../../sdk/redaction
+        vaultstart: ../../sdk/vault-start # the start command that reads secrets from OCI Vault
+    image: aegis-kb:local
+    command: ["serve", "--port", "8000"]
+    environment: *kb-env
+    volumes: *kb-volumes
+    extra_hosts: ["host.docker.internal:host-gateway"] # reach an Ollama or model server running on the host (Linux needs this)
+    ports: ["127.0.0.1:${AEGIS_KB_PORT:-8010}:8000"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      qdrant: {condition: service_healthy, required: false} # absent unless its profile is on
+      elasticsearch: {condition: service_healthy, required: false}
+      opensearch: {condition: service_healthy, required: false}
+      embed: {condition: service_healthy, required: false}
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ../../services/kb
+      args:
+        UV_EXTRAS: ${AEGIS_KB_BUILD_EXTRAS:-} # e.g. --extra local, for the in-process embedder
+      # the shared redaction library (decision G3)
+      additional_contexts:
+        redaction: ../../sdk/redaction
+        vaultstart: ../../sdk/vault-start # the start command that reads secrets from OCI Vault
+    image: aegis-kb:local
+    command: ["worker"]
+    healthcheck:
+      disable: true # the image's check probes the API port; the worker serves no HTTP
+    environment: *kb-env
+    volumes: *kb-volumes
+    extra_hosts: ["host.docker.internal:host-gateway"] # reach an Ollama or model server running on the host (Linux needs this)
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      qdrant: {condition: service_healthy, required: false} # absent unless its profile is on
+      elasticsearch: {condition: service_healthy, required: false}
+      opensearch: {condition: service_healthy, required: false}
+      embed: {condition: service_healthy, required: false}
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  qdrant-data:
+  es-data:
+  os-data:
+  hf-cache:
+  kb-objects:

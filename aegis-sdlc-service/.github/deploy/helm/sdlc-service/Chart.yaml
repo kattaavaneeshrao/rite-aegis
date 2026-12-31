@@ -1,0 +1,6 @@
+apiVersion: v2
+name: sdlc-service
+description: SDLC-Service's API, worker, beat, migrations and Redis, in the namespace sdlc. Its sandbox runs under Docker on the server (../../sandbox).
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

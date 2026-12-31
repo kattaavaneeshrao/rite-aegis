@@ -1,0 +1,107 @@
+{{- /*
+  The console: nginx (as user 101, not root) serving the pages and forwarding /api to the backend
+  (values.backend). It has no settings or secrets of its own and talks to the Kubernetes API not at
+  all, so it gets no service-account token.
+*/ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aegis-web
+  labels:
+    {{- include "web.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "web.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "web.labels" . | nindent 8 }}
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        # the nginx-unprivileged image's user
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: console
+          image: {{ required "image.repository (ghcr.io/<owner>/aegisrite-web) is required" .Values.image.repository }}:{{ required "image.tag (the commit's image tag) is required" .Values.image.tag }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: AEGIS_BACKEND
+              value: {{ .Values.backend | default (printf "http://backend.%s.svc.cluster.local:8000" .Release.Namespace) | quote }}
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 20
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aegis-web
+  labels:
+    {{- include "web.labels" . | nindent 4 }}
+spec:
+  {{- with .Values.nodePort }}
+  # On the server's 127.0.0.1 only (k3s nodeport-addresses); the host's nginx passes the site to it.
+  type: NodePort
+  {{- end }}
+  selector:
+    {{- include "web.selector" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      {{- with .Values.nodePort }}
+      nodePort: {{ . }}
+      {{- end }}
+---
+{{- /*
+  Nothing in the cluster calls the console: it answers only the node (the host's nginx through the
+  NodePort, the kubelet's probes), which Kubernetes always lets through. And it never needs the
+  server's metadata service (it reads no secrets). The backend's chart has the same rules for every
+  pod of a shared namespace; these hold the console to them on its own too.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aegis-web
+  labels:
+    {{- include "web.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "web.selector" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32

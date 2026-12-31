@@ -1,0 +1,35 @@
+{{- if .Values.ingress.enabled }}
+# The backend's API from outside the cluster, on ingress.host (GitHub variable AEGIS_INGRESS_HOST).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: backend
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "backend") | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- if .Values.ingress.tlsSecret }}
+  tls:
+    - hosts: [{{ .Values.ingress.host | quote }}]
+      secretName: {{ .Values.ingress.tlsSecret | quote }}
+  {{- end }}
+  rules:
+    - host: {{ required "ingress.host is required when the ingress is on" .Values.ingress.host | quote }}
+      http:
+        paths:
+          {{- range .Values.ingress.paths }}
+          - path: {{ . | quote }}
+            pathType: Prefix
+            backend:
+              service:
+                name: backend
+                port:
+                  name: http
+          {{- end }}
+{{- end }}

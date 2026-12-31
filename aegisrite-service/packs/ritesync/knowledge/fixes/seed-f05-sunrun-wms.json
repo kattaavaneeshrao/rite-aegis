@@ -1,0 +1,15 @@
+{
+  "fix_id": "seed-f05-sunrun-wms",
+  "title": "Seeded from the error document: F05 WMS CSV returned 404 (SUNRUN_WMS)",
+  "product": "RITESYNC",
+  "rule_id": "F05",
+  "component": "Extractor (WMS)",
+  "error_text": "Error while connecting to get CSV file from WSM source. Status code: 404",
+  "root_cause": "The WMS source returned 404 for the CSV file the extractor asked for.",
+  "resolution": "Re-queued the table as an incremental load: UPDATE RITE_MASTER_SYNC SET request_type = 'IncrementalLoad' WHERE REQUEST_ID IN (...); Aegis's action: A01 with load_type IncrementalLoad. (Seeded from the error document, SUNRUN_WMS sheet; not a recorded incident.)",
+  "resolution_type": "action",
+  "verification_outcome": "unverified",
+  "seeded": true,
+  "environment": "SUNRUN_WMS",
+  "source": "RiteSync error document, SUNRUN_WMS sheet"
+}

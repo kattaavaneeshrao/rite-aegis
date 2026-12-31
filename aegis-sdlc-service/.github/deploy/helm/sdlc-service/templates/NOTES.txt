@@ -1,0 +1,5 @@
+SDLC-Service {{ .Values.image.tag }} is deployed to namespace {{ .Release.Namespace }} ({{ .Values.environment }}).
+In the cluster: http://sdlc-api.{{ .Release.Namespace }}.svc.cluster.local:8000; sandboxd: {{ .Values.sandbox.url }}
+
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+  kubectl -n {{ .Release.Namespace }} logs deploy/sdlc-api

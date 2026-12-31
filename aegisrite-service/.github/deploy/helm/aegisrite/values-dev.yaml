@@ -1,0 +1,10 @@
+# dev: deployed on every push to the dev branch, into the namespace aegisrite, which it shares with
+# the console (aegisrite-web), or the GitHub variable K8S_NAMESPACE of the dev environment.
+environment: dev
+
+# The host's nginx sends the dev site to 127.0.0.1:30080.
+backend:
+  nodePort: 30080
+
+kafka:
+  storage: 5Gi

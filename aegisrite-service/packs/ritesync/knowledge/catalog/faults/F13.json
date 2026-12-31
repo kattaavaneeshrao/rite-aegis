@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "inform",
+    "implemented": true
+  },
+  "component": "Kafka",
+  "description": "Kafka consumers are falling further behind: the number of waiting messages stayed above the limit for the whole check window and did not go down. Data reaches the target late.",
+  "item_id": "F13",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Infra",
+  "tier": "inform",
+  "title": "Consumer lag growing",
+  "usual_fix": "A person checks that the loader is running and the target database is not slow. Restart the loader only if it is idle while the lag grows. The incident closes by itself once the lag is back under the limit."
+}

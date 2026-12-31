@@ -1,0 +1,47 @@
+// Logs from the sample application (docker compose --profile sample). It is the worked example for
+// onboarding a real product: copy ../templates/app-logs.alloy.example, change the names and the path.
+
+local.file_match "sample" {
+  path_targets = [{
+    __path__  = "/var/log/apps/sample/*.log",
+    product   = "sample",
+    env       = sys.env("AEGIS_ENV"),
+    source    = "file",
+  }]
+}
+
+loki.source.file "sample" {
+  targets    = local.file_match.sample.targets
+  forward_to = [loki.process.sample.receiver]
+}
+
+loki.process "sample" {
+  forward_to = [loki.process.redact.receiver]
+
+  // lines are JSON: {"ts": "...", "level": "info", "component": "...", "msg": "...", "trace_id": "...", "incident_id": "..."}
+  stage.json {
+    expressions = {
+      ts          = "ts",
+      level       = "level",
+      component   = "component",
+      trace_id    = "trace_id",
+      incident_id = "incident_id",
+    }
+  }
+  stage.timestamp {
+    source = "ts"
+    format = "RFC3339Nano"
+  }
+  stage.labels {
+    values = {
+      level     = "",
+      component = "",
+    }
+  }
+  stage.structured_metadata {
+    values = {
+      trace_id    = "",
+      incident_id = "",
+    }
+  }
+}

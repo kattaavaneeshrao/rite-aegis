@@ -1,0 +1,124 @@
+{{- /*
+  The gateway's Redis: replay store, rate counters and the run-time repository allow-list. Its
+  password is read from OCI Vault into the pod's memory by the init container (the gateway's image,
+  whose start command reads Vault), and written from there into a config file in the same memory, so
+  it is in neither the process list nor the environment. The append-only file keeps the data across
+  a restart; the volume is kept when the release is removed.
+*/ -}}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: public-api-redis-data
+  labels:
+    {{- include "gw.labels" (dict "ctx" $ "name" "public-api-redis") | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with .Values.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.redis.storage }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: public-api-redis
+  labels:
+    {{- include "gw.labels" (dict "ctx" $ "name" "public-api-redis") | nindent 4 }}
+spec:
+  selector:
+    {{- include "gw.selector" (dict "ctx" $ "name" "public-api-redis") | nindent 4 }}
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: public-api-redis
+  labels:
+    {{- include "gw.labels" (dict "ctx" $ "name" "public-api-redis") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "gw.selector" (dict "ctx" $ "name" "public-api-redis") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gw.labels" (dict "ctx" $ "name" "public-api-redis") | nindent 8 }}
+      annotations:
+        {{- include "gw.checksum" (pick .Values "vault") | nindent 8 }}
+    spec:
+      {{- include "gw.podCommon" . | nindent 6 }}
+      securityContext:
+        # the image's redis user (999, group 1000)
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: vault
+          image: {{ include "gw.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # no command after it: it writes the file and stops
+          command: ["aegis-vault-start"]
+          env:
+            {{- include "gw.vaultEnv" . | nindent 12 }}
+            - name: VAULT_FILES
+              value: {{ printf "/run/vault/redis-password=%s" .Values.vault.redisPassword | quote }}
+          securityContext:
+            {{- include "gw.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          volumeMounts:
+            - name: vault
+              mountPath: /run/vault
+      containers:
+        - name: redis
+          image: {{ .Values.redis.image }}
+          command:
+            - sh
+            - -c
+            - |
+              umask 077
+              # requirepass "<password>", with \ and " escaped as redis.conf reads them
+              printf 'requirepass "%s"\n' "$(sed 's/\\/\\\\/g; s/"/\\"/g' /run/vault/redis-password)" > /run/vault/redis.conf
+              exec redis-server /run/vault/redis.conf --appendonly yes --maxmemory 128mb --maxmemory-policy noeviction
+          ports:
+            - name: redis
+              containerPort: 6379
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "REDISCLI_AUTH=\"$(cat /run/vault/redis-password)\" redis-cli ping | grep -q PONG"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "REDISCLI_AUTH=\"$(cat /run/vault/redis-password)\" redis-cli ping | grep -q PONG"]
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.redis.resources | nindent 12 }}
+          securityContext:
+            {{- include "gw.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: vault
+              mountPath: /run/vault
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: public-api-redis-data
+        {{- include "gw.vaultVolume" "vault" | nindent 8 }}

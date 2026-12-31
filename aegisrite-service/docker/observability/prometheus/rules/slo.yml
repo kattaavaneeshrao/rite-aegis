@@ -1,0 +1,84 @@
+# Service level objectives from TRD 18.2, as Prometheus rules.
+#
+# The metric names below are the CONTRACT Aegis services are expected to emit (docs/observability.md,
+# "What Aegis services must emit"). The services that own them are not built yet, so on a live stack these
+# rules produce no data until they are; they are unit-tested against synthetic series
+# (prometheus/tests/slo_test.yml, `promtool test rules`). A latency SLO is the share of events at or under the
+# objective, read from the histogram bucket whose `le` equals the objective.
+groups:
+  - name: aegis-slo-sli
+    interval: 30s
+    rules:
+      - record: aegis:sli:console_availability:ratio_rate5m
+        expr: |
+          sum(rate(aegis_http_requests_total{code!~"5.."}[5m]))
+          / sum(rate(aegis_http_requests_total[5m]))
+
+      - record: aegis:sli:detection_latency_under_60s:ratio_rate5m
+        expr: |
+          sum(rate(aegis_detection_latency_seconds_bucket{le="60"}[5m]))
+          / sum(rate(aegis_detection_latency_seconds_count[5m]))
+
+      - record: aegis:sli:approval_to_execution_under_10s:ratio_rate5m
+        expr: |
+          sum(rate(aegis_approval_to_execution_seconds_bucket{le="10"}[5m]))
+          / sum(rate(aegis_approval_to_execution_seconds_count[5m]))
+
+      - record: aegis:sli:kill_switch_under_2s:ratio_rate5m
+        expr: |
+          sum(rate(aegis_kill_switch_effect_seconds_bucket{le="2"}[5m]))
+          / sum(rate(aegis_kill_switch_effect_seconds_count[5m]))
+
+      - record: aegis:sli:map_freshness_under_30s:ratio_rate5m
+        expr: |
+          sum(rate(aegis_map_status_age_seconds_bucket{le="30"}[5m]))
+          / sum(rate(aegis_map_status_age_seconds_count[5m]))
+
+      - record: aegis:sli:ask_first_token_under_3s:ratio_rate5m
+        expr: |
+          sum(rate(aegis_ask_first_token_seconds_bucket{le="3"}[5m]))
+          / sum(rate(aegis_ask_first_token_seconds_count[5m]))
+
+  - name: aegis-slo-alerts
+    rules:
+      - alert: AegisConsoleAvailabilitySLO
+        expr: aegis:sli:console_availability:ratio_rate5m < 0.995
+        for: 15m
+        labels: { severity: warning, team: platform, slo: console_availability }
+        annotations:
+          summary: "Console availability below 99.5%"
+
+      - alert: AegisDetectionLatencySLO
+        expr: aegis:sli:detection_latency_under_60s:ratio_rate5m < 0.95
+        for: 15m
+        labels: { severity: critical, team: platform, slo: detection_latency }
+        annotations:
+          summary: "Fewer than 95% of detections raised an incident within 60 s"
+
+      - alert: AegisApprovalToExecutionSLO
+        expr: aegis:sli:approval_to_execution_under_10s:ratio_rate5m < 0.95
+        for: 15m
+        labels: { severity: warning, team: platform, slo: approval_to_execution }
+        annotations:
+          summary: "Fewer than 95% of approved actions were sent within 10 s"
+
+      # The kill switch objective is 100%: any slower activation is an alert, not a trend.
+      - alert: AegisKillSwitchSLO
+        expr: aegis:sli:kill_switch_under_2s:ratio_rate5m < 1
+        labels: { severity: critical, team: platform, slo: kill_switch }
+        annotations:
+          summary: "A kill switch activation took longer than 2 s to take effect"
+
+      - alert: AegisMapFreshnessSLO
+        expr: aegis:sli:map_freshness_under_30s:ratio_rate5m < 0.95
+        for: 15m
+        labels: { severity: warning, team: platform, slo: map_freshness }
+        annotations:
+          summary: "Live map status is older than 30 s for more than 5% of readings"
+
+      - alert: AegisAskFirstTokenSLO
+        expr: aegis:sli:ask_first_token_under_3s:ratio_rate5m < 0.95
+        for: 15m
+        labels: { severity: warning, team: platform, slo: ask_first_token }
+        annotations:
+          summary: "Ask Aegis took more than 3 s to first token for more than 5% of questions"

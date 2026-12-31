@@ -1,0 +1,36 @@
+{
+  "action": {
+    "code": "A01",
+    "parameters": {
+      "table": "{entity}"
+    }
+  },
+  "attributes": {
+    "allowed_tiers": "auto",
+    "implemented": true
+  },
+  "component": "Fusion BIP",
+  "description": "The BI Publisher session token was invalid when the extractor created its data model (validateSession Failure). The session expired or was dropped; the data is fine.",
+  "detection": {
+    "enabled": true,
+    "entity": "entity_id",
+    "grouping_window_seconds": 900,
+    "match": {
+      "level": [
+        "error"
+      ],
+      "message_regex": "(?i)validateSession Failure:? due to invalid BIPSessionToken"
+    },
+    "threshold": {
+      "count": 1,
+      "within_seconds": 60
+    }
+  },
+  "item_id": "F03",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Runbook R2",
+  "tier": "auto",
+  "title": "Invalid BIPSessionToken",
+  "usual_fix": "Re-queue the table with its current load type; a new session is opened on the next run (runbook R2)."
+}

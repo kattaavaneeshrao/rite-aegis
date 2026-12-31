@@ -1,0 +1,5 @@
+# dev: deployed on every push to the dev branch, into the namespace aegisrite, next to the backend.
+environment: dev
+
+# The host's nginx sends the dev site here (127.0.0.1:30090); the console forwards /api to the backend.
+nodePort: 30090

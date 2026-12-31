@@ -1,0 +1,30 @@
+// Traces: Aegis services send OTLP here, Alloy forwards to Tempo (TRD 18.1). The traceparent
+// header that flows browser -> API -> workflow -> activity ties the spans together.
+
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  timeout = "2s"
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = sys.env("TEMPO_ENDPOINT")
+    tls {
+      insecure = true
+    }
+  }
+}

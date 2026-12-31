@@ -1,0 +1,37 @@
+{
+  "action": {
+    "code": "A01",
+    "parameters": {
+      "load_type": "IncrementalLoad",
+      "table": "{entity}"
+    }
+  },
+  "attributes": {
+    "allowed_tiers": "auto",
+    "implemented": true
+  },
+  "component": "Extractor (WMS)",
+  "description": "The WMS source returned 404 for the CSV file the extractor asked for.",
+  "detection": {
+    "enabled": true,
+    "entity": "entity_id",
+    "grouping_window_seconds": 900,
+    "match": {
+      "level": [
+        "error"
+      ],
+      "message_regex": "(?i)connecting to get CSV file from (?:WMS|WSM) source\\.? Status code:? 404\\b"
+    },
+    "threshold": {
+      "count": 1,
+      "within_seconds": 60
+    }
+  },
+  "item_id": "F05",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Runbook R4",
+  "tier": "auto",
+  "title": "WMS CSV fetch returns 404",
+  "usual_fix": "Re-queue as IncrementalLoad (runbook R4)."
+}

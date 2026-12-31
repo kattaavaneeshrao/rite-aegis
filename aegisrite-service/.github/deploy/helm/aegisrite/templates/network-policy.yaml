@@ -1,0 +1,78 @@
+{{- /*
+  The instance metadata service (169.254.169.254) signs a caller in as the server (instance
+  principal), which may read this environment's secrets in OCI Vault. Only the pods that read Vault
+  (label aegis.rite.digital/vault, set by the chart) may reach it; every other pod in the namespace
+  (Kafka, OPA, TEI, Qdrant) can reach anything but that address.
+  k3s enforces NetworkPolicy itself (its embedded network policy controller).
+*/ -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: no-instance-metadata
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "network") | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: aegis.rite.digital/vault
+        operator: DoesNotExist
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+{{- /*
+  Inside the namespace, nothing reaches a pod unless a rule below lets it: Redis (sessions, the
+  Celery queue), Kafka, OPA, Core, kb-api, TEI and Qdrant answer only the pods that use them.
+  The backend is left open: it is the way in (the host's nginx, through its NodePort), and Aegis's
+  own pods call it. Traffic from the node itself (the kubelet's probes) is always allowed by
+  Kubernetes. Egress is not restricted here, except the metadata service above.
+*/}}
+{{- $app := list "backend" "worker" "celery-worker" "celery-beat" "signals" }}
+{{- $kb := list "kb-api" "kb-worker" }}
+{{- $rules := list
+  (dict "to" "redis" "from" $app)
+  (dict "to" "kafka" "from" (concat $app (list "kafka")))
+  (dict "to" "opa" "from" $app)
+  (dict "to" "core" "from" (concat $app (list "core")))
+  (dict "to" "kb-api" "from" (concat $app $kb))
+  (dict "to" "tei" "from" $kb)
+  (dict "to" "qdrant" "from" $kb)
+}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "network") | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values: [backend]
+  policyTypes: [Ingress]
+{{- range $rules }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-ingress" .to }}
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "network") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" $ "name" .to) | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: {{ toJson .from }}
+{{- end }}

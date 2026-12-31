@@ -1,0 +1,5 @@
+The SDLC public API {{ .Values.image.tag }} is deployed to namespace {{ .Release.Namespace }} ({{ .Values.environment }}).
+In the cluster: http://public-api.{{ .Release.Namespace }}.svc.cluster.local:8080
+
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/part-of=sdlc
+  kubectl -n {{ .Release.Namespace }} logs deploy/public-api

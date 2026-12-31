@@ -1,0 +1,4 @@
+The Aegis console {{ .Values.image.tag }} is deployed to namespace {{ .Release.Namespace }} ({{ .Values.environment }}).
+
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/name=aegis-web
+  kubectl -n {{ .Release.Namespace }} logs deploy/aegis-web

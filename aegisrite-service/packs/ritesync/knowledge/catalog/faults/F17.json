@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "human",
+    "implemented": false
+  },
+  "component": "SFTP staging",
+  "description": null,
+  "item_id": "F17",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Code",
+  "tier": "human",
+  "title": "Loader tries SFTP with empty credentials",
+  "usual_fix": null
+}

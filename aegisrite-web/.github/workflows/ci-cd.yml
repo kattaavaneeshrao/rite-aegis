@@ -1,0 +1,406 @@
+# The console's pipeline, the same way as aegisrite-service's (.github/deploy/README.md there):
+#   pull request, nightly   typecheck, tests, build; the image built and scanned; nothing is pushed
+#   push to dev / sit       the same, then the image goes to GitHub's registry (GHCR) with the job's own
+#                           token, and once the server is set up Helm deploys it next to the backend
+#   Run workflow            (Actions tab) on dev or sit: the same as a push
+#
+# Jobs:
+#   changes        where this run publishes and deploys
+#   web            typecheck, tests, production build
+#   deploy-check   the Helm chart and this workflow are valid
+#   image          the image built and scanned (HIGH/CRITICAL with a fix fail the run)
+#   ci-ok          the single check to require before merging
+#   publish        on a dev or sit push: ghcr.io/<owner>/aegisrite-web:<sha> and :<env>, with its own GITHUB_TOKEN
+#   deploy         on this repository's self-hosted runner on the k3s server (label aegis-dev / aegis-sit), in the GitHub
+#                  environment dev or sit, signed in with GitHub's own OIDC token: `helm upgrade --atomic`,
+#                  then a smoke test that rolls back on failure
+#
+# Nothing is stored: no registry login, no cluster login, no secret. The GitHub environments dev and sit
+# must allow only their own branch (Settings > Environments > Deployment branches). Setup: .github/deploy/README.md.
+name: CI-CD
+
+on:
+  pull_request:
+  push:
+    branches: [main, aegis-v2, dev, sit]
+  schedule:
+    - cron: "30 1 * * *" # 01:30 UTC: the scan sees newly published vulnerabilities
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A pull request's older run is cancelled by a newer one; every other run finishes, so a deploy is
+# never stopped half-way. The nightly run has a queue of its own.
+concurrency:
+  group: ci-cd-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      publish_env: ${{ steps.target.outputs.publish_env }}
+      deploy_env: ${{ steps.target.outputs.deploy_env }}
+      apt_day: ${{ steps.target.outputs.apt_day }}
+    steps:
+      # A push (or manual run) on dev or sit publishes its image. It deploys, to that branch's environment, only
+      # when the repository variable K8S_DEPLOY_ENABLED names the environment (e.g. "dev" or "dev sit") and the
+      # server is set up (K8S_API_CA, printed by aegisrite-service's make-deployer.sh). Otherwise it ends green.
+      - name: Where this run publishes and deploys
+        id: target
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          K8S_API_CA: ${{ vars.K8S_API_CA }}
+          ENABLED: ${{ vars.K8S_DEPLOY_ENABLED }}
+        run: |
+          case "$EVENT:$REF" in
+            push:refs/heads/dev | workflow_dispatch:refs/heads/dev) target=dev ;;
+            push:refs/heads/sit | workflow_dispatch:refs/heads/sit) target=sit ;;
+            *) target= ;;
+          esac
+          publish=$target
+          echo "publish_env=$publish" >> "$GITHUB_OUTPUT"
+          if [ -n "$target" ]; then
+            if ! printf '%s\n' $ENABLED | tr ',' '\n' | grep -qx "$target"; then
+              echo "::notice title=Deploy to $target is off::Image published only. To deploy $target too, add $target to the repository variable K8S_DEPLOY_ENABLED (now: ${ENABLED:-not set}; e.g. \"dev\" or \"dev sit\")."
+              target=
+            elif [ -z "$K8S_API_CA" ]; then
+              echo "::notice title=Deploy to $target skipped::The server isn't set up yet (repository variable K8S_API_CA missing). The image is published; deploying starts by itself once it's set (.github/deploy/README.md)."
+              target=
+            fi
+          fi
+          echo "deploy_env=$target" >> "$GITHUB_OUTPUT"
+          echo "apt_day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+          echo "event=$EVENT ref=$REF publishes for: ${publish:-nothing}, deploys to: ${target:-nowhere}"
+
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20.20.2
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test -- --run
+      - run: npm run build
+
+  deploy-check:
+    name: deploy check (chart, workflow)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CHART: .github/deploy/helm/aegisrite-web
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.16.4
+      - name: Chart lints and renders valid objects for dev and sit
+        run: |
+          for env in dev sit; do
+            args=(-f "$CHART/values.yaml" -f "$CHART/values-$env.yaml"
+                  --set-string image.repository=ghcr.io/ci/aegisrite-web --set-string image.tag=ci)
+            helm lint --strict "$CHART" "${args[@]}"
+            helm template aegis-web "$CHART" --namespace aegisrite "${args[@]}" > "$RUNNER_TEMP/$env.yaml"
+            docker run --rm -v "$RUNNER_TEMP:/w:ro" ghcr.io/yannh/kubeconform:v0.6.7 \
+              -strict -summary -kubernetes-version 1.31.0 "/w/$env.yaml"
+          done
+      - name: Workflow syntax (actionlint)
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color -shellcheck=
+
+  image:
+    name: image (build, scan)
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: aegisrite-web:ci
+          build-args: APT_REFRESH=${{ needs.changes.outputs.apt_day }}
+          cache-from: type=gha,scope=image-web
+          cache-to: type=gha,mode=max,scope=image-web
+      - name: Vulnerability scan (fails on HIGH or CRITICAL with a fix available)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0, pinned to the commit
+        with:
+          image-ref: aegisrite-web:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  ci-ok:
+    name: ci-ok
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [changes, web, deploy-check, image]
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          for name, job in needs.items():
+              print(f"{name:14} {job['result']}")
+          bad = [f"{name} ({job['result']})" for name, job in needs.items() if job["result"] != "success"]
+          if bad:
+              print("Not green: " + ", ".join(bad), file=sys.stderr)
+              sys.exit(1)
+          PY
+
+  # To GitHub's own registry (GHCR), with this job's GITHUB_TOKEN: no registry account or token is
+  # stored anywhere. The package is private and linked to this repository.
+  publish:
+    name: publish to GHCR
+    needs: [changes, ci-ok]
+    if: >-
+      !cancelled() && needs.changes.outputs.publish_env != '' && needs.ci-ok.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io/<owner>/aegisrite-web, and prune its old versions
+    env:
+      PUBLISH_ENV: ${{ needs.changes.outputs.publish_env }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Rebuilt from the build cache the image job just filled (same day), so the layers are the ones it scanned.
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
+          build-args: APT_REFRESH=${{ needs.changes.outputs.apt_day }}
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:${{ env.PUBLISH_ENV }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=image-web
+      # GitHub's package storage is limited: keep the newest versions, remove older ones. A pod that
+      # restarts uses the copy on the server.
+      - name: Remove old image versions
+        uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5
+        with:
+          package-name: ${{ github.event.repository.name }}
+          package-type: container
+          min-versions-to-keep: 100
+      - name: Summary
+        run: echo "Pushed \`$IMAGE:$GITHUB_SHA\` and \`:$PUBLISH_ENV\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---- deploy to Kubernetes (dev or sit), next to the backend ----
+  deploy:
+    name: deploy ${{ needs.changes.outputs.deploy_env }}
+    needs: [changes, publish]
+    if: >-
+      !cancelled() && needs.changes.outputs.deploy_env != '' && needs.publish.result == 'success'
+    # This repository's runner on that environment's server, registered by infra with the label
+    # aegis-<env> (aegisrite-service: SERVER-SETUP.md, step 5). It holds no cluster login: that is
+    # GitHub's short-lived OIDC token for this job.
+    runs-on: [self-hosted, "aegis-${{ needs.changes.outputs.deploy_env }}"]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # the OIDC token the job signs in to k3s with; nothing is stored
+      packages: read # this job's GITHUB_TOKEN becomes the cluster's pull login for this deploy
+    environment:
+      name: ${{ needs.changes.outputs.deploy_env }}
+    concurrency:
+      group: deploy-web-${{ needs.changes.outputs.deploy_env }}
+      cancel-in-progress: false
+    env:
+      DEPLOY_ENV: ${{ needs.changes.outputs.deploy_env }}
+      # dev shares the namespace aegisrite with the backend; sit's is still to be decided
+      NAMESPACE: ${{ vars.K8S_NAMESPACE || (needs.changes.outputs.deploy_env == 'dev' && 'aegisrite' || format('aegis-{0}', needs.changes.outputs.deploy_env)) }}
+      RELEASE: aegis-web
+      CHART: .github/deploy/helm/aegisrite-web
+      IMAGE_TAG: ${{ github.sha }}
+      HELM_TIMEOUT: ${{ vars.HELM_TIMEOUT || '10m' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # helm and kubectl are downloaded fresh into this job's own temp folder and checked against
+      # their published SHA-256, never taken from the runner's shared tool cache: a file another
+      # job left on this machine can't stand in for them.
+      - name: helm and kubectl (fresh, checksum verified)
+        env:
+          HELM_VERSION: v3.16.4
+          KUBECTL_VERSION: v1.31.4
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/deploy-bin"; rm -rf "$bin"; mkdir -p "$bin"; cd "$bin"
+          curl -fsSLo helm.tgz "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
+          echo "$(curl -fsSL "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz.sha256sum" | cut -d' ' -f1)  helm.tgz" | sha256sum -c -
+          tar -xzf helm.tgz --strip-components=1 linux-amd64/helm
+          curl -fsSLo kubectl "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl"
+          echo "$(curl -fsSL "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl.sha256")  kubectl" | sha256sum -c -
+          chmod 755 helm kubectl; rm -f helm.tgz
+          echo "$bin" >> "$GITHUB_PATH"
+          ./helm version --short; ./kubectl version --client=true | head -1
+
+      # A kubeconfig with no secret in it: the API server's address and CA (repository variables,
+      # printed by aegisrite-service's make-deployer.sh) and, as the login, GitHub's OIDC token for this job, fetched
+      # by .github/deploy/scripts/github-oidc-token.py and fetched again when it runs out.
+      - name: Cluster access (GitHub OIDC, this environment's namespace only)
+        env:
+          K8S_API_SERVER: ${{ vars.K8S_API_SERVER || 'https://127.0.0.1:6443' }}
+          K8S_API_CA: ${{ vars.K8S_API_CA }}
+        run: |
+          command -v python3 > /dev/null || { echo "::error::python3 is not installed on this runner"; exit 1; }
+          if [ -z "$K8S_API_CA" ]; then
+            echo "::error::Missing repository variable K8S_API_CA: the line .github/deploy/scripts/make-deployer.sh prints"
+            exit 1
+          fi
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$KUBECONFIG" >> "$GITHUB_ENV"
+          plugin="$GITHUB_WORKSPACE/.github/deploy/scripts/github-oidc-token.py"
+          ( umask 077; cat > "$KUBECONFIG" <<KC
+          apiVersion: v1
+          kind: Config
+          clusters:
+            - name: aegis
+              cluster:
+                server: $K8S_API_SERVER
+                certificate-authority-data: $K8S_API_CA
+          users:
+            - name: github-actions
+              user:
+                exec:
+                  apiVersion: client.authentication.k8s.io/v1
+                  command: python3
+                  args: ["$plugin"]
+                  interactiveMode: Never
+          contexts:
+            - name: deploy
+              context: { cluster: aegis, user: github-actions, namespace: $NAMESPACE }
+          current-context: deploy
+          KC
+          )
+          if [ "$(kubectl auth can-i create deployments -n "$NAMESPACE")" != yes ]; then
+            echo "::error::This job can't manage namespace $NAMESPACE. Was k3s installed with .github/deploy/k3s/authentication-config.yaml, and has make-deployer.sh been run for $NAMESPACE $DEPLOY_ENV? (.github/deploy/SERVER-SETUP.md)"
+            kubectl auth whoami 2>&1 | sed 's/^/  /' || true
+            exit 1
+          fi
+          if [ "$(kubectl auth can-i create namespaces || true)" = yes ]; then
+            echo "::warning::This job's sign-in has cluster-wide rights; it should be bound to $NAMESPACE only (make-deployer.sh)."
+          fi
+          echo "Deploying $DEPLOY_ENV to namespace $NAMESPACE as $(kubectl auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null || echo 'the GitHub environment')"
+
+      # The cluster pulls the console's image from GHCR with this job's own GITHUB_TOKEN (packages: read),
+      # written as the Secret registry-pull-web (its own: the backend's deploys write registry-pull, so
+      # the two never replace each other's) before Helm runs. The token stops working when the job
+      # ends; the image stays on the server and a pod that restarts uses it. A pull needed later (the
+      # server rebuilt, its image cache cleared) gives ImagePullBackOff until the deploy is run again.
+      - name: Registry login for this deploy
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # server-side apply: no last-applied annotation holding a copy of the Secret
+          python3 - <<'PY' | kubectl -n "$NAMESPACE" apply --server-side --force-conflicts --field-manager=aegis-web-deploy -f - > /dev/null
+          import base64, json, os
+          auth = base64.b64encode(f"{os.environ['GITHUB_ACTOR']}:{os.environ['REGISTRY_TOKEN']}".encode()).decode()
+          config = {"auths": {"ghcr.io": {"auth": auth}}}
+          print(json.dumps({
+              "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/dockerconfigjson",
+              "metadata": {"name": "registry-pull-web", "labels": {"app.kubernetes.io/part-of": "aegis"}},
+              "data": {".dockerconfigjson": base64.b64encode(json.dumps(config).encode()).decode()},
+          }))
+          PY
+          echo "registry-pull-web updated for this deploy (ghcr.io, valid while this job runs)"
+
+      - name: Helm upgrade
+        env:
+          BACKEND: ${{ vars.AEGIS_BACKEND }}
+        run: |
+          args=(upgrade --install "$RELEASE" "$CHART" --namespace "$NAMESPACE"
+                -f "$CHART/values.yaml" -f "$CHART/values-$DEPLOY_ENV.yaml"
+                --set-string "image.repository=ghcr.io/${GITHUB_REPOSITORY,,}"
+                --set-string "image.tag=$IMAGE_TAG"
+                --atomic --timeout "$HELM_TIMEOUT" --history-max 10)
+          # only when the backend isn't "backend" in the same namespace
+          if [ -n "$BACKEND" ]; then args+=(--set-string "backend=$BACKEND"); fi
+          helm "${args[@]}"
+
+      # The page answers, and /api reaches the backend through the console (any answer from the
+      # backend counts: 2xx, or 401/403 before signing in). A failure rolls back to the previous release.
+      - name: Smoke test
+        run: |
+          kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/name=aegis-web -o wide
+          # The status code is the word after "HTTP/1.1" wherever wget prints it: on a header line
+          # ("  HTTP/1.1 200 OK") and in busybox's error line ("wget: server returned error: HTTP/1.1 502 ...").
+          status() {
+            kubectl -n "$NAMESPACE" exec deploy/aegis-web -c console -- wget -S -qO /dev/null "$1" 2>&1 |
+              awk '{for (i = 1; i < NF; i++) if ($i ~ /^HTTP\//) code = $(i + 1)} END {print code}'
+          }
+          page=$(status http://127.0.0.1:8080/)
+          if ! kubectl -n "$NAMESPACE" get service backend >/dev/null 2>&1; then
+            # The backend (aegisrite-service) deploys separately: until it has, /api has nothing behind it.
+            echo "page: ${page:-no answer}  /api: not checked, the backend isn't deployed in $NAMESPACE yet"
+            if [ "$page" = 200 ]; then
+              echo "::warning::The console is up, but the backend isn't deployed in $NAMESPACE yet: /api will answer 502 until it is"
+              exit 0
+            fi
+          else
+            api=$(status http://127.0.0.1:8080/api/v1/auth/me)
+            echo "page: ${page:-no answer}  /api through the console: ${api:-no answer}"
+            case "$page:$api" in
+              200:2??|200:401|200:403) exit 0 ;;
+            esac
+          fi
+          echo "::error::Smoke test failed: the page or the backend behind /api didn't answer"
+          if [ "$(helm -n "$NAMESPACE" history "$RELEASE" -o json | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" -gt 1 ]; then
+            echo "Rolling back to the previous release"
+            helm -n "$NAMESPACE" rollback "$RELEASE" 0 --wait --timeout "$HELM_TIMEOUT"
+          fi
+          exit 1
+
+      - name: What went wrong
+        if: failure()
+        run: |
+          [ -s "${KUBECONFIG:-}" ] || exit 0
+          kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/name=aegis-web -o wide || true
+          kubectl -n "$NAMESPACE" get events --sort-by=.lastTimestamp | grep -i aegis-web | tail -30 || true
+          for pod in $(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/name=aegis-web -o name); do
+            echo "::group::$pod"
+            kubectl -n "$NAMESPACE" describe "$pod" | tail -30
+            kubectl -n "$NAMESPACE" logs "$pod" --all-containers --tail=80 || true
+            echo "::endgroup::"
+          done
+          helm -n "$NAMESPACE" history "$RELEASE" || true
+
+      - name: Summary
+        if: success()
+        run: |
+          {
+            echo "### Console deployed to $DEPLOY_ENV"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Namespace | \`$NAMESPACE\` |"
+            echo "| Image | \`ghcr.io/${GITHUB_REPOSITORY,,}:$IMAGE_TAG\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The runner keeps no cluster login between jobs.
+      - name: Remove the kubeconfig
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kubeconfig"

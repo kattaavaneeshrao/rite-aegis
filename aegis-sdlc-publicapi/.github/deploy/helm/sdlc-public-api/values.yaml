@@ -1,0 +1,57 @@
+# The SDLC public API (the gateway) and its own Redis. values-<env>.yaml holds what differs per
+# environment; the pipeline sets image.repository and image.tag, and passes settings, vault and
+# repositories from the GitHub environment's variables (.github/deploy/scripts/gateway_settings.py).
+
+environment: ""
+
+# ghcr.io/<owner>/aegis-sdlc-publicapi:<commit sha>, pushed by the publish job with its own GITHUB_TOKEN.
+image:
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Written by the deploy job before each Helm run, from that job's own GITHUB_TOKEN (valid while the
+# job runs; the image then stays on the server). Not part of the release.
+imagePullSecrets:
+  - name: registry-pull-public-api
+
+# The gateway's settings, as environment variables PUBLIC_API_<NAME> (gateway/.env.example), from
+# the GitHub environment's variables. No secret: the signing key and Redis password come from Vault.
+settings: {}
+
+# Where the secrets are (the GitHub environment's OCI_VAULT_OCID, OCI_SECRET_PREFIX, OCI_REGION) and
+# their names in the vault, after the prefix. The pods read them when they start, signed in as the
+# server (an OCI instance principal), with vault-start (gateway/vault-start).
+vault:
+  ocid: ""
+  prefix: ""
+  region: ""
+  # an Ed25519 private key, PKCS#8 PEM (openssl genpkey -algorithm ed25519)
+  signingKey: PUBLIC-API-SIGNING-KEY
+  redisPassword: PUBLIC-API-REDIS-PASSWORD
+
+# The operator's repository allow-list (PUBLIC_API_REPOSITORIES_FILE), as JSON text:
+# {"<client id>": ["github/<owner>/<name>", ...]}. Empty: no file; clients register their own.
+repositories: ""
+
+replicas: 1
+
+# The gateway's port on the server's 127.0.0.1 only (k3s nodeport-addresses), for the host's nginx
+# when something outside the cluster calls it; empty keeps it inside the cluster.
+nodePort: ""
+
+resources:
+  requests: { cpu: 50m, memory: 128Mi }
+  limits: { cpu: "1", memory: 512Mi }
+
+# The replay store, the counters and the run-time allow-list. Its append-only file keeps them across
+# a restart; the volume is kept when the release is removed.
+redis:
+  image: redis:7.2.6-alpine
+  storage: 1Gi
+  resources:
+    requests: { cpu: 25m, memory: 32Mi }
+    limits: { cpu: 500m, memory: 192Mi }
+
+# The cluster's default StorageClass when empty (k3s: local-path).
+storageClass: ""

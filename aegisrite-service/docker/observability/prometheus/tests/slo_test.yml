@@ -1,0 +1,87 @@
+# Unit tests for rules/slo.yml:  promtool test rules prometheus/tests/slo_test.yml  (run from docker/observability)
+rule_files:
+  - ../rules/slo.yml
+
+evaluation_interval: 30s
+
+tests:
+  # Healthy: 100 detections per minute, 98 of them within 60 s -> SLI 0.98, no alert.
+  - name: detection latency within objective
+    interval: 30s
+    input_series:
+      - series: 'aegis_detection_latency_seconds_bucket{le="60"}'
+        values: "0+49x60" # +49 per 30 s
+      - series: 'aegis_detection_latency_seconds_bucket{le="+Inf"}'
+        values: "0+50x60"
+      - series: "aegis_detection_latency_seconds_count"
+        values: "0+50x60"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: AegisDetectionLatencySLO
+        exp_alerts: []
+    promql_expr_test:
+      - expr: aegis:sli:detection_latency_under_60s:ratio_rate5m
+        eval_time: 20m
+        exp_samples:
+          - labels: '{__name__="aegis:sli:detection_latency_under_60s:ratio_rate5m"}'
+            value: 0.98
+
+  # Unhealthy: only 80% within 60 s for longer than 15 minutes -> the alert fires.
+  - name: detection latency breaches objective
+    interval: 30s
+    input_series:
+      - series: 'aegis_detection_latency_seconds_bucket{le="60"}'
+        values: "0+40x120"
+      - series: "aegis_detection_latency_seconds_count"
+        values: "0+50x120"
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: AegisDetectionLatencySLO
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+              slo: detection_latency
+            exp_annotations:
+              summary: "Fewer than 95% of detections raised an incident within 60 s"
+
+  # 5xx responses drive console availability below 99.5%.
+  - name: console availability breach
+    interval: 30s
+    input_series:
+      - series: 'aegis_http_requests_total{code="200"}'
+        values: "0+95x120"
+      - series: 'aegis_http_requests_total{code="503"}'
+        values: "0+5x120"
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: AegisConsoleAvailabilitySLO
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+              slo: console_availability
+            exp_annotations:
+              summary: "Console availability below 99.5%"
+
+  # The kill switch has no error budget: one slow activation fires immediately (no `for`).
+  - name: one slow kill switch activation fires immediately
+    interval: 30s
+    input_series:
+      - series: 'aegis_kill_switch_effect_seconds_bucket{le="2"}'
+        values: "0+1x20 20+0x20" # all activations fast, then they stop
+      - series: "aegis_kill_switch_effect_seconds_count"
+        values: "0+1x20 20+1x20" # ...then activations keep coming but none is within 2 s
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: AegisKillSwitchSLO
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+              slo: kill_switch
+            exp_annotations:
+              summary: "A kill switch activation took longer than 2 s to take effect"
+      - eval_time: 8m
+        alertname: AegisKillSwitchSLO
+        exp_alerts: []

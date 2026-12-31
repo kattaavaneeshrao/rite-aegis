@@ -1,0 +1,15 @@
+{
+  "fix_id": "seed-f21-summit-prod-manual",
+  "title": "Seeded from the error document: F21 duplicates by ROW_ID, a person decided (SUMMIT_PROD)",
+  "product": "RITESYNC",
+  "rule_id": "F21",
+  "component": "Loader",
+  "error_text": "The following tables have duplicates:",
+  "root_cause": "The target had duplicate ROW_ID rows. Rewinding doesn't repair these.",
+  "resolution": "Duplicates by ROW_ID need a manual decision (the document): a person checked which rows were duplicated and decided how to repair them. Aegis proposes no action for this fault. (Seeded from the error document, SUMMIT_PROD sheet; not a recorded incident.)",
+  "resolution_type": "manual",
+  "verification_outcome": "unverified",
+  "seeded": true,
+  "environment": "SUMMIT_PROD",
+  "source": "RiteSync error document, SUMMIT_PROD sheet"
+}

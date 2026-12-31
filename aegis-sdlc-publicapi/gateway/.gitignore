@@ -1,0 +1,10 @@
+# Local secrets and key material. The compose file mounts keys/ read-only.
+.env
+keys/
+
+# Tool caches and build output
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/

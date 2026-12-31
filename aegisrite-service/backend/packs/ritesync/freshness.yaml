@@ -1,0 +1,12 @@
+# Tables RiteSync loads on a schedule, for the freshness / SLA check (story 07, detection plan
+# 6.2). A table whose last finished load is older than every_minutes + grace_minutes has breached,
+# and the fallback opens an Unknown fault (U01) at HIGH for it.
+#
+# Empty until the RiteSync team says which tables load how often (decision D1). For example:
+#
+# tables:
+#   - entity: INV_SUPPLY        # as in the entity_id label
+#     every_minutes: 60
+#     grace_minutes: 15
+#     event: load.finished      # the event label that marks a finished load
+tables: []

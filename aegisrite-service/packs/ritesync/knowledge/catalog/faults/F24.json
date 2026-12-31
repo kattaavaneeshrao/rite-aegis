@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "approve, human",
+    "implemented": false
+  },
+  "component": "Target",
+  "description": null,
+  "item_id": "F24",
+  "kind": "fault",
+  "severity": "high",
+  "source": "Blueprint F6",
+  "tier": "approve",
+  "title": "Target connection or login fails",
+  "usual_fix": null
+}

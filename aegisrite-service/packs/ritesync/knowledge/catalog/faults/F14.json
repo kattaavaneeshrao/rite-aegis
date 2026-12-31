@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "investigate",
+    "implemented": true
+  },
+  "component": "Kafka / Loader",
+  "description": "Extraction finished and the load message was published, but the loader never consumed it: the table sits in EXTRACTIONCOMPLETED with an UNPROCESSED load row.",
+  "item_id": "F14",
+  "kind": "fault",
+  "severity": "high",
+  "source": "Code",
+  "tier": "investigate",
+  "title": "Load message lost",
+  "usual_fix": "Re-sync the missing window. A plain re-queue would skip it, because the watermark already moved on."
+}

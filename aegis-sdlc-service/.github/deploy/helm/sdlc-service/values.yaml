@@ -1,0 +1,79 @@
+# SDLC-Service in Kubernetes: the API, the Celery worker and beat, the migrations (a pre-upgrade Job)
+# and its own Redis. Its sandbox (sandboxd and the egress proxies) runs under Docker on the same
+# server (.github/deploy/sandbox). values-<env>.yaml holds what differs per environment; the pipeline
+# sets image.repository and image.tag and passes settings, database, githubApp and vault from the
+# GitHub environment's variables (.github/deploy/scripts/sdlc_settings.py).
+
+environment: ""
+
+# ghcr.io/<owner>/<repo>:service-<commit sha>, pushed by the publish job with its own GITHUB_TOKEN.
+image:
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Written by the deploy job before each Helm run, from that job's own GITHUB_TOKEN.
+imagePullSecrets:
+  - name: registry-pull-sdlc
+
+# SDLC_<NAME> settings from the GitHub environment. No secret.
+settings: {}
+
+# The database: the URL is built in the pod from these and the password from Vault. The login's
+# default search_path is its schema (set by the DBA), so the tables go there.
+database:
+  host: ""
+  port: "5432"
+  name: ""
+  user: ""
+  sslmode: require
+
+# With SDLC_GITHUB_APP_ID set: the App's private key and webhook secret are read from Vault too.
+githubApp:
+  enabled: false
+
+# Where the secrets are, and their names in the vault after the prefix.
+vault:
+  ocid: ""
+  prefix: ""
+  region: ""
+  dbPassword: SDLC-DB-PASSWORD
+  redisPassword: SDLC-REDIS-PASSWORD
+  signingKey: SDLC-SIGNING-KEY
+  sandboxToken: SDLC-SANDBOX-TOKEN
+  githubAppKey: SDLC-GITHUB-APP-KEY
+  githubWebhookSecret: SDLC-GITHUB-WEBHOOK-SECRET
+
+# sandboxd, under Docker on the server, published on k3s's pod-network address only.
+sandbox:
+  url: http://10.42.0.1:17410
+
+api:
+  replicas: 1
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: "1", memory: 1Gi }
+
+worker:
+  concurrency: 2
+  resources:
+    requests: { cpu: 200m, memory: 512Mi }
+    limits: { cpu: "2", memory: 2Gi }
+
+beat:
+  resources:
+    requests: { cpu: 25m, memory: 128Mi }
+    limits: { cpu: 250m, memory: 256Mi }
+
+# The API's port on the server's 127.0.0.1 only (k3s nodeport-addresses), e.g. for GitHub's webhooks
+# through nginx; empty keeps it inside the cluster (the poller reads GitHub instead).
+nodePort: ""
+
+redis:
+  image: redis:7.2.6-alpine
+  storage: 1Gi
+  resources:
+    requests: { cpu: 25m, memory: 32Mi }
+    limits: { cpu: 500m, memory: 192Mi }
+
+storageClass: ""

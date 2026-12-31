@@ -1,0 +1,43 @@
+# k3s (kube-apiserver) trusts GitHub Actions' sign-in tokens (OIDC) for this repository's deploys,
+# so the pipeline needs no stored cluster login: nothing to renew, nothing that can leak.
+# Installed once with k3s (SERVER-SETUP.md, step 2):
+#   --kube-apiserver-arg=authentication-config=/u01/k3s/auth/authentication-config.yaml
+#
+# A token is accepted only when GitHub signed it for the audience aegis-k3s, for a job of one of
+# the repositories below that runs in the GitHub environment dev or sit. Those environments allow
+# only their own branch (Settings > Environments), so a pull request's job never gets such a token.
+#   aegisrite-service     Aegis's backend                  namespace aegisrite
+#   aegisrite-web         Aegis's console                  namespace aegisrite
+#   aegis-sdlc-publicapi  the SDLC public API (gateway)    namespace sdlc
+#   aegis-sdlc-service    the SDLC service                 namespace sdlc (its sandbox: Docker on the server)
+# Being listed here gives a repository no rights: those come only from make-deployer.sh, which
+# binds the token's user, github:<repository>:<environment>, to one namespace. Kubernetes' own
+# logins (k3s's admin, service accounts) are unchanged. kube-apiserver fetches GitHub's signing keys
+# from token.actions.githubusercontent.com (outbound HTTPS).
+#
+# Changing this file on a running server: kube-apiserver reloads it by itself within a minute
+# (check with `sudo k3s kubectl get --raw /metrics | grep authentication_config_controller`, or
+# restart k3s: `sudo systemctl restart k3s`).
+#
+# Kubernetes 1.34 or newer; on older k3s use apiVersion: apiserver.config.k8s.io/v1beta1.
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthenticationConfiguration
+jwt:
+  - issuer:
+      url: https://token.actions.githubusercontent.com
+      audiences:
+        - aegis-k3s
+    claimValidationRules:
+      - expression: >-
+          claims.repository in [
+            'RiteProductsPlatform/aegisrite-service',
+            'RiteProductsPlatform/aegisrite-web',
+            'RiteProductsPlatform/aegis-sdlc-publicapi',
+            'RiteProductsPlatform/aegis-sdlc-service'
+          ]
+        message: only the aegisrite-service, aegisrite-web, aegis-sdlc-publicapi and aegis-sdlc-service repositories deploy here
+      - expression: "has(claims.environment) && claims.environment in ['dev', 'sit']"
+        message: only jobs in the GitHub environments dev and sit deploy here
+    claimMappings:
+      username:
+        expression: "'github:' + claims.repository + ':' + claims.environment"

@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "auto",
+    "implemented": true
+  },
+  "component": "Sentinel",
+  "description": "Sentinel cannot read one of its sources (a log file or the control database), so it may miss problems.",
+  "item_id": "F37",
+  "kind": "fault",
+  "severity": "high",
+  "source": "Sentinel",
+  "tier": "auto",
+  "title": "Sentinel itself unhealthy",
+  "usual_fix": "Check the source is up and reachable; Sentinel recovers by itself once it can read it again."
+}

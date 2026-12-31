@@ -1,0 +1,155 @@
+{
+  "$defs": {
+    "EventType": {
+      "description": "What kind of signal this is; used for routing.",
+      "enum": [
+        "aegis.signal.log",
+        "aegis.signal.metric",
+        "aegis.signal.state",
+        "aegis.signal.probe",
+        "aegis.signal.heartbeat"
+      ],
+      "title": "EventType",
+      "type": "string"
+    },
+    "JsonValue": {}
+  },
+  "additionalProperties": false,
+  "description": "One signal, in the TRD's envelope. Immutable: use ``model_copy(update=...)`` to change one.",
+  "properties": {
+    "specversion": {
+      "default": "1.0",
+      "pattern": "^1\\.0$",
+      "title": "Specversion",
+      "type": "string"
+    },
+    "id": {
+      "description": "ULID; the dedupe key",
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+      "title": "Id",
+      "type": "string"
+    },
+    "type": {
+      "$ref": "#/$defs/EventType"
+    },
+    "source": {
+      "description": "connector/<instance id>",
+      "pattern": "^connector/[A-Za-z0-9][A-Za-z0-9._-]*$",
+      "title": "Source",
+      "type": "string"
+    },
+    "time": {
+      "description": "When it happened at the source, UTC",
+      "format": "date-time",
+      "title": "Time",
+      "type": "string"
+    },
+    "product": {
+      "minLength": 1,
+      "title": "Product",
+      "type": "string"
+    },
+    "environment": {
+      "minLength": 1,
+      "title": "Environment",
+      "type": "string"
+    },
+    "component_instance_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Component Instance Id"
+    },
+    "entity_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Entity Id"
+    },
+    "level": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Level"
+    },
+    "request_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Request Id"
+    },
+    "data": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "title": "Data",
+      "type": "object"
+    },
+    "redaction_version": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Set once the event has been redacted",
+      "title": "Redaction Version"
+    },
+    "schema_version": {
+      "default": "1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "traceparent": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Traceparent"
+    }
+  },
+  "required": [
+    "id",
+    "type",
+    "source",
+    "time",
+    "product",
+    "environment",
+    "data"
+  ],
+  "title": "SignalEvent",
+  "type": "object"
+}

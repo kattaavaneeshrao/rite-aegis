@@ -1,0 +1,54 @@
+# Lint, type-check and test without a local Python, uv or make:
+#   docker compose -f services/sdlc/docker-compose.test.yml run --rm test
+# Clean up afterwards with `docker compose -f services/sdlc/docker-compose.test.yml down -v`.
+name: aegis-sdlc-test
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sdlc
+      POSTGRES_PASSWORD: sdlc-test
+      POSTGRES_DB: aegis_sdlc
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sdlc -d aegis_sdlc"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  test:
+    build:
+      context: .
+      target: dev
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SDLC_DATABASE_URL: postgresql+asyncpg://sdlc:sdlc-test@db:5432/aegis_sdlc
+      SDLC_REDIS_URL: redis://redis:6379/0
+      SDLC_SIGNING_KEY_FILE: /tmp/sdlc-test-signing.pem
+      SDLC_APP_ENV: test
+      SDLC_AEGIS_BASE_URL: http://aegis.test
+      # the contract is mounted so the container reads the repository copy
+      SDLC_CONTRACTS_DIR: /contracts
+      # caches go to /tmp so the mounted source stays clean
+      RUFF_CACHE_DIR: /tmp/ruff-cache
+      MYPY_CACHE_DIR: /tmp/mypy-cache
+      COVERAGE_FILE: /tmp/.coverage
+    volumes:
+      - ./:/app
+      - ./contracts:/contracts:ro
+    command:
+      - sh
+      - -c
+      - ruff check src tests images/workspace && ruff format --check src tests images/workspace && mypy --strict src tests && pytest --cov

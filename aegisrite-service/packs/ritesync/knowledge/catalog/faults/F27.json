@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "inform",
+    "implemented": true
+  },
+  "component": "Data",
+  "description": "A reconciliation scan found rows that exist in Fusion but not in the target.",
+  "item_id": "F27",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Code",
+  "tier": "inform",
+  "title": "Rows missing in target",
+  "usual_fix": "Re-sync the affected windows for the table, then check the row counts match (a person starts this)."
+}

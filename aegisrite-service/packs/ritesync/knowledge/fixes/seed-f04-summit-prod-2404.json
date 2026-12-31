@@ -1,0 +1,15 @@
+{
+  "fix_id": "seed-f04-summit-prod-2404",
+  "title": "Seeded from the error document: F04 data model 2404_0.xdm already exists, request 2404 (SUMMIT_PROD)",
+  "product": "RITESYNC",
+  "rule_id": "F04",
+  "component": "Fusion BIP",
+  "error_text": "Error While Creating the Data Model: PublicReportServiceImpl::executeCreateObject Failure: due to object [/~[user]/ConverRiteTest/2404_0.xdm] already exists.",
+  "root_cause": "The data model (.xdm) an earlier run created for the table's request was still in the service account's BI Publisher catalogue, so creating it again failed with \"already exists\".",
+  "resolution": "Signed in to Fusion, went to Reports & Analytics, then the Catalog and the ConverRite folder, and deleted the files named with the table's request id (2404_0.xdm). Then ran an initial load of the table: UPDATE RITE_MASTER_SYNC SET request_type = 'IntialLoad' WHERE REQUEST_ID IN (2404); Aegis's plan for this fault: A02 (remove the leftover object) then A03 (initial load). (Seeded from the error document, SUMMIT_PROD sheet; not a recorded incident.)",
+  "resolution_type": "action",
+  "verification_outcome": "unverified",
+  "seeded": true,
+  "environment": "SUMMIT_PROD",
+  "source": "RiteSync error document, SUMMIT_PROD sheet"
+}

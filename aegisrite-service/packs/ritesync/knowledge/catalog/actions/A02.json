@@ -1,0 +1,13 @@
+{
+  "attributes": {
+    "implemented": true,
+    "preview": "Delete {object} from the ConverRite folder of the BI Publisher catalog for {table}",
+    "protective": false
+  },
+  "description": "Deletes a data model or report an earlier run left in the service account's BI Publisher catalog (the ConverRite folder), so the next run can create it again.",
+  "item_id": "A02",
+  "kind": "action",
+  "notes": "Precondition: The object exists in the service account's catalog and belongs to this table's request. Verification: The object is no longer in the catalog. Rollback: None needed; the next run creates the object again. Affects: Fusion BI Publisher catalog.",
+  "tier": "auto",
+  "title": "Remove leftover BIP object"
+}

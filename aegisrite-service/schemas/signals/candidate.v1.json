@@ -1,0 +1,226 @@
+{
+  "$defs": {
+    "EvidenceLine": {
+      "additionalProperties": false,
+      "description": "One redacted log line behind a candidate, with what identifies it.",
+      "properties": {
+        "signal_id": {
+          "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+          "title": "Signal Id",
+          "type": "string"
+        },
+        "time": {
+          "format": "date-time",
+          "title": "Time",
+          "type": "string"
+        },
+        "level": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Level"
+        },
+        "component": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Component"
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Id"
+        },
+        "line": {
+          "maxLength": 4000,
+          "title": "Line",
+          "type": "string"
+        }
+      },
+      "required": [
+        "signal_id",
+        "time",
+        "line"
+      ],
+      "title": "EvidenceLine",
+      "type": "object"
+    },
+    "JsonValue": {}
+  },
+  "additionalProperties": false,
+  "description": "Something the Detection workflow must decide on: an incident, Suspected, or dismissed.",
+  "properties": {
+    "schema_version": {
+      "const": "1",
+      "default": "1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "id": {
+      "description": "ULID; the dedupe key",
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+      "title": "Id",
+      "type": "string"
+    },
+    "product": {
+      "pattern": "^[A-Z][A-Z0-9_]{0,31}$",
+      "title": "Product",
+      "type": "string"
+    },
+    "environment": {
+      "pattern": "^[A-Z][A-Z0-9_]{0,31}$",
+      "title": "Environment",
+      "type": "string"
+    },
+    "kind": {
+      "enum": [
+        "rule_match",
+        "new_error_type",
+        "rate_spike",
+        "freshness_breach",
+        "silence",
+        "unreachable",
+        "db_slow",
+        "db_pool"
+      ],
+      "title": "Kind",
+      "type": "string"
+    },
+    "rule_code": {
+      "anyOf": [
+        {
+          "pattern": "^[FU][0-9]{2,3}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Rule Code"
+    },
+    "match": {
+      "anyOf": [
+        {
+          "enum": [
+            "full",
+            "partial"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Match"
+    },
+    "component": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Component"
+    },
+    "entity": {
+      "anyOf": [
+        {
+          "pattern": "^[A-Za-z0-9_.$#-]{1,128}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Entity"
+    },
+    "group_key": {
+      "maxLength": 255,
+      "minLength": 1,
+      "title": "Group Key",
+      "type": "string"
+    },
+    "first_seen": {
+      "format": "date-time",
+      "title": "First Seen",
+      "type": "string"
+    },
+    "last_seen": {
+      "format": "date-time",
+      "title": "Last Seen",
+      "type": "string"
+    },
+    "count": {
+      "minimum": 1,
+      "title": "Count",
+      "type": "integer"
+    },
+    "persisted_minutes": {
+      "default": 0,
+      "minimum": 0,
+      "title": "Persisted Minutes",
+      "type": "integer"
+    },
+    "details": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "title": "Details",
+      "type": "object"
+    },
+    "evidence": {
+      "items": {
+        "$ref": "#/$defs/EvidenceLine"
+      },
+      "maxItems": 20,
+      "minItems": 1,
+      "title": "Evidence",
+      "type": "array"
+    },
+    "raised_at": {
+      "format": "date-time",
+      "title": "Raised At",
+      "type": "string"
+    }
+  },
+  "required": [
+    "id",
+    "product",
+    "environment",
+    "kind",
+    "group_key",
+    "first_seen",
+    "last_seen",
+    "count",
+    "evidence",
+    "raised_at"
+  ],
+  "title": "Candidate",
+  "type": "object"
+}

@@ -1,0 +1,8 @@
+# Only the package goes into the kb image (named build context "vaultstart").
+tests/
+**/__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+*.egg-info/

@@ -1,0 +1,67 @@
+{{- $img := include "aegis.image" (dict "ctx" $ "component" "backend") }}
+# The signals service (decision G1): reads each environment's Loki, redacts, publishes to Kafka,
+# maps and checks. It keeps where it has read each Loki up to on its own volume, so a restart
+# neither re-reads nor skips lines. One at a time (Recreate): the volume is mounted by one pod.
+{{ include "aegis.pvc" (dict "ctx" $ "name" "signals-state" "component" "signals" "size" .Values.signals.storage) }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: signals
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "signals") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" $ "name" "signals") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aegis.labels" (dict "ctx" $ "name" "signals") | nindent 8 }}
+        {{- include "aegis.vaultLabel" . | nindent 8 }}
+      annotations:
+        {{- include "aegis.appChecksum" . | nindent 8 }}
+    spec:
+      {{- include "aegis.podCommon" . | nindent 6 }}
+      securityContext:
+        {{- include "aegis.podSecurity" . | nindent 8 }}
+      initContainers:
+        {{- include "aegis.waitForBackend" . | nindent 8 }}
+      containers:
+        - name: signals
+          image: {{ $img }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # args, not command: the image's ENTRYPOINT (aegis-vault-start) reads the secrets first
+          args: ["python", "-m", "app.signals"]
+          {{- include "aegis.envFrom" . | nindent 10 }}
+          {{- include "aegis.backendVault" (dict "ctx" $ "keys" true) | nindent 10 }}
+          startupProbe:
+            exec: &metrics
+              command:
+                - python
+                - -c
+                - import os, urllib.request as u; u.urlopen('http://localhost:%s/' % os.environ['SIGNALS_METRICS_PORT'], timeout=3)
+            periodSeconds: 10
+            failureThreshold: 30
+          livenessProbe:
+            exec: *metrics
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.signals.resources | nindent 12 }}
+          securityContext:
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/aegis-signals
+            {{- include "aegis.keyMounts" . | nindent 12 }}
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: signals-state
+        {{- include "aegis.keyVolumes" . | nindent 8 }}
+        {{- include "aegis.scriptsVolume" . | nindent 8 }}

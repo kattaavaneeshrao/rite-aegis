@@ -1,0 +1,32 @@
+# The console: nginx serving the built pages and forwarding /api to the backend. No settings but
+# where the backend is, and no secrets at all. values-<env>.yaml holds what differs per environment;
+# the pipeline sets image.repository and image.tag.
+
+environment: ""
+
+# ghcr.io/<owner>/aegisrite-web:<commit sha>, pushed by the publish job with its own GITHUB_TOKEN.
+image:
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Written by the deploy job before each Helm run, from that job's own GITHUB_TOKEN (valid while the
+# job runs; the image then stays on the server). Not part of the release.
+imagePullSecrets:
+  - name: registry-pull-web
+
+# The backend's API, as the console's nginx reaches it. Empty: the Service `backend` (aegisrite-service's chart
+# names it so) in this release's namespace, by its full name http://backend.<namespace>.svc.cluster.local:8000.
+# Always a full name: nginx looks the host up itself (resolver), without the cluster's search domains, so a short
+# name such as "backend" is not found and every /api call answers 502.
+backend: ""
+
+replicas: 1
+
+# The console's port on the server's 127.0.0.1 only (k3s nodeport-addresses), for the host's nginx;
+# empty keeps it inside the cluster.
+nodePort: ""
+
+resources:
+  requests: { cpu: 25m, memory: 32Mi }
+  limits: { cpu: 500m, memory: 128Mi }

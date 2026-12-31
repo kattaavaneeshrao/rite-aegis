@@ -1,0 +1,43 @@
+{{- /*
+  Before an install or upgrade changes anything: the migrations. vault-start reads every secret this
+  release needs first, so a missing one (or one the server may not read) fails the deploy here, named
+  in this Job's log, before any pod changes. Alembic's upgrade is idempotent; a failed one leaves the
+  previous release running.
+*/ -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sdlc-migrate
+  labels:
+    {{- include "sdlc.labels" (dict "ctx" $ "name" "sdlc-migrate") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        {{- include "sdlc.labels" (dict "ctx" $ "name" "sdlc-migrate") | nindent 8 }}
+    spec:
+      {{- include "sdlc.podCommon" . | nindent 6 }}
+      restartPolicy: Never
+      securityContext:
+        {{- include "sdlc.podSecurity" . | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "sdlc.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- include "sdlc.command" (list "migrate") | nindent 10 }}
+          env:
+            {{- include "sdlc.appEnv" . | nindent 12 }}
+          securityContext:
+            {{- include "sdlc.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: "1", memory: 512Mi }
+          volumeMounts:
+            {{- include "sdlc.keyMounts" . | nindent 12 }}
+      volumes:
+        {{- include "sdlc.vaultVolume" "keys" | nindent 8 }}

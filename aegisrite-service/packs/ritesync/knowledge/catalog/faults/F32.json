@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "approve",
+    "implemented": false
+  },
+  "component": "Backend API",
+  "description": null,
+  "item_id": "F32",
+  "kind": "fault",
+  "severity": "high",
+  "source": "Code",
+  "tier": "approve",
+  "title": "Backend process down",
+  "usual_fix": null
+}

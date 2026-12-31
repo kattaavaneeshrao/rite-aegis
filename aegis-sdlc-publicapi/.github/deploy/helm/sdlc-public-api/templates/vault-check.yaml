@@ -1,0 +1,51 @@
+{{- /*
+  Before an install or upgrade changes anything, a short Job reads both secrets from OCI Vault (into
+  its own memory, then gone): a missing one, or one the server may not read, fails the deploy at
+  once, naming the secret in this Job's log, instead of as a pod that never starts and a Helm timeout.
+*/ -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: public-api-vault-check
+  labels:
+    {{- include "gw.labels" (dict "ctx" $ "name" "public-api-vault-check") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        {{- include "gw.labels" (dict "ctx" $ "name" "public-api-vault-check") | nindent 8 }}
+    spec:
+      {{- include "gw.podCommon" . | nindent 6 }}
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vault-check
+          image: {{ include "gw.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # no command after it: it reads the secrets, writes them to memory and stops
+          command: ["aegis-vault-start"]
+          env:
+            {{- include "gw.vaultEnv" . | nindent 12 }}
+            - name: VAULT_FILES
+              value: {{ printf "/run/vault/signing-key=%s /run/vault/redis-password=%s" .Values.vault.signingKey .Values.vault.redisPassword | quote }}
+          securityContext:
+            {{- include "gw.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          volumeMounts:
+            - name: vault
+              mountPath: /run/vault
+      volumes:
+        {{- include "gw.vaultVolume" "vault" | nindent 8 }}

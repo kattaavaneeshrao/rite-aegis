@@ -1,0 +1,75 @@
+# nginx for the Aegis console. ${AEGIS_BACKEND} is filled in at start (nginx's envsubst templates).
+# The backend is looked up when a request comes, through the container's own DNS resolvers
+# (${NGINX_LOCAL_RESOLVERS}, filled in by the image from /etc/resolv.conf), not once at start: the
+# console starts even while the backend is down or being recreated, and finds it again after.
+server {
+    listen 8080;
+    server_name _;
+    root /usr/share/nginx/html;
+
+    resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;
+    set $backend ${AEGIS_BACKEND};
+
+    # Everything the console loads is its own; fonts and images are bundled, nothing comes from a CDN. The one outside
+    # address the page talks to is Microsoft's sign-in (the browser swaps Entra's code for tokens itself).
+    # A location that sets its own add_header drops these, so each location that serves the page repeats them.
+    add_header Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self' https://login.microsoftonline.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "same-origin" always;
+
+    location = /healthz {
+        access_log off;
+        return 200 "ok\n";
+    }
+
+    # Ask Aegis answers line by line (NDJSON): pass each line on as it comes.
+    location = /api/v1/ask/stream {
+        proxy_pass $backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 120s;
+    }
+
+    # Suggesting a log mapping from Loki may wait up to a minute for the AI model: give it longer than other calls.
+    location ~ ^/api/v1/products/[^/]+/log-mapping:suggest$ {
+        proxy_pass $backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+        client_max_body_size 1m;
+    }
+
+    location /api/ {
+        proxy_pass $backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+        client_max_body_size 1m;
+    }
+
+    # Hashed build files never change; the page itself is always fetched fresh.
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        add_header Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self' https://login.microsoftonline.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "same-origin" always;
+        try_files $uri =404;
+    }
+    location / {
+        add_header Cache-Control "no-store";
+        add_header Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self' https://login.microsoftonline.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "same-origin" always;
+        try_files $uri /index.html;
+    }
+}

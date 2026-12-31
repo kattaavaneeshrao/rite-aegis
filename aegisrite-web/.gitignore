@@ -1,0 +1,44 @@
+# python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+coverage.xml
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# local state and secrets: never commit
+deploy/.env
+deploy/knowledge/
+.data/
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+!deploy/.env.example
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# node / frontend
+node_modules/
+dist-ssr/
+*.local
+.vite/
+*.tsbuildinfo
+
+# Local working notes for the AI tooling and project management: kept on disk, not in the repository.
+/.agent/
+/.guidelines/
+/.specialists/
+/project-management/

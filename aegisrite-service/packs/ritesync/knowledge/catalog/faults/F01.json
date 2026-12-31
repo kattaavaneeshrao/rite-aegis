@@ -1,0 +1,36 @@
+{
+  "action": {
+    "code": "A01",
+    "parameters": {
+      "table": "{entity}"
+    }
+  },
+  "attributes": {
+    "allowed_tiers": "auto",
+    "implemented": true
+  },
+  "component": "Fusion BIP",
+  "description": "Fusion BI Publisher returned 502 Bad Gateway for one table's extract. It is usually a short hiccup on the Fusion side; the table's data is not affected, only this run failed.",
+  "detection": {
+    "enabled": true,
+    "entity": "entity_id",
+    "grouping_window_seconds": 900,
+    "match": {
+      "level": [
+        "error"
+      ],
+      "message_regex": "(?i)\\b502\\b(?: Error)?:? Bad Gateway(?:.*?\\btable (?P<entity_id>[A-Za-z0-9_$#]+))?"
+    },
+    "threshold": {
+      "count": 1,
+      "within_seconds": 60
+    }
+  },
+  "item_id": "F01",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Runbook R1",
+  "tier": "auto",
+  "title": "502 Bad Gateway on one table",
+  "usual_fix": "Re-queue the table (IncrementalLoad, or IntialLoad for full-refresh tables) with a growing wait between tries (runbook R1)."
+}

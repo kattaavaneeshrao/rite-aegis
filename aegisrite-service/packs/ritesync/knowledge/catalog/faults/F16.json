@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "approve",
+    "implemented": true
+  },
+  "component": "SFTP staging",
+  "description": "The staging filesystem (where extract files wait for the loader) is 80% full or more.",
+  "item_id": "F16",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Infra",
+  "tier": "approve",
+  "title": "Disk at 80% or more",
+  "usual_fix": "Purge staging files older than 2 days that no unprocessed load still needs (with approval)."
+}

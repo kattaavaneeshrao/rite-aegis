@@ -1,0 +1,98 @@
+{{- /*
+  The API, the Celery worker and beat: one image, three commands, as their image's user (10001). Each
+  reads its secrets from OCI Vault when it starts (_helpers.tpl: sdlc.appEnv, sdlc.command).
+*/ -}}
+{{- $components := list
+  (dict "name" "sdlc-api" "args" (list "serve") "replicas" .Values.api.replicas "resources" .Values.api.resources "http" true)
+  (dict "name" "sdlc-worker" "args" (list "worker" "--concurrency" (toString .Values.worker.concurrency)) "replicas" 1 "resources" .Values.worker.resources "http" false)
+  (dict "name" "sdlc-beat" "args" (list "beat") "replicas" 1 "resources" .Values.beat.resources "http" false)
+}}
+{{- range $c := $components }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $c.name }}
+  labels:
+    {{- include "sdlc.labels" (dict "ctx" $ "name" $c.name) | nindent 4 }}
+spec:
+  replicas: {{ $c.replicas }}
+  {{- if eq $c.name "sdlc-beat" }}
+  # one scheduler at a time
+  strategy:
+    type: Recreate
+  {{- else }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "sdlc.selector" (dict "ctx" $ "name" $c.name) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sdlc.labels" (dict "ctx" $ "name" $c.name) | nindent 8 }}
+      annotations:
+        {{- include "sdlc.checksum" $ | nindent 8 }}
+    spec:
+      {{- include "sdlc.podCommon" $ | nindent 6 }}
+      securityContext:
+        {{- include "sdlc.podSecurity" $ | nindent 8 }}
+      containers:
+        - name: {{ trimPrefix "sdlc-" $c.name }}
+          image: {{ include "sdlc.image" $ }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          {{- include "sdlc.command" $c.args | nindent 10 }}
+          env:
+            {{- include "sdlc.appEnv" $ | nindent 12 }}
+          {{- if $c.http }}
+          ports:
+            - name: http
+              containerPort: 8000
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 60
+          # ready when the database answers
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 20
+            failureThreshold: 5
+          {{- end }}
+          resources:
+            {{- toYaml $c.resources | nindent 12 }}
+          securityContext:
+            {{- include "sdlc.containerSecurity" $ | nindent 12 }}
+          volumeMounts:
+            {{- include "sdlc.keyMounts" $ | nindent 12 }}
+      volumes:
+        {{- include "sdlc.vaultVolume" "keys" | nindent 8 }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sdlc-api
+  labels:
+    {{- include "sdlc.labels" (dict "ctx" $ "name" "sdlc-api") | nindent 4 }}
+spec:
+  {{- with .Values.nodePort }}
+  # On the server's 127.0.0.1 only (k3s nodeport-addresses), for the host's nginx.
+  type: NodePort
+  {{- end }}
+  selector:
+    {{- include "sdlc.selector" (dict "ctx" $ "name" "sdlc-api") | nindent 4 }}
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+      {{- with .Values.nodePort }}
+      nodePort: {{ . }}
+      {{- end }}

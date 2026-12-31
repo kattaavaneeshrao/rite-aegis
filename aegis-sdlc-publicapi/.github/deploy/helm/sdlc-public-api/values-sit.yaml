@@ -1,0 +1,4 @@
+# sit: its server and namespace are still to be decided (K8S_NAMESPACE of the sit environment).
+environment: sit
+
+nodePort: 30101

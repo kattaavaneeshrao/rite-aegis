@@ -1,0 +1,45 @@
+# How RiteSync's log lines map onto the signal envelope (decision G4, detection plan section 5).
+#
+# For each field the first source that gives a value wins: a stream label, then a field of the
+# line when the line is JSON, then the `value` group of a regex over the line. Written from DEV's
+# Loki on 14 Oct 2026, checked again on 15 Oct: RiteSync's streams label component, level,
+# service_name, env and product only. The table, request id, event and error code are fields of
+# the JSON lines its Java services write (`table`, `requestId`, `event`, `errorCode`); its Python
+# and Spring services log plain text. The label sources stay first, for streams that add them.
+product: RITESYNC
+
+fields:
+  level:
+    labels: [level]
+    json: [level]
+    # "2026-10-14 08:26:25,740 INFO werkzeug: ...", "2026-10-14 07:37:16.450 ERROR 1 --- [...]",
+    # "ERROR:ritesync.db:Oracle load failed ..."
+    regex: '^(?:\d{4}-\d{2}-\d{2}[ T][0-9:.,]+\s+)?(?P<value>TRACE|DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL|FATAL)\b'
+  component:
+    labels: [component, service_name]
+    json: [service]
+  entity:
+    labels: [entity_id]
+    json: [table, entityId, entity_id]
+  request_id:
+    labels: [request_id]
+    json: [requestId, request_id]
+
+# Copied into data.attributes, so rules (detection blocks in the kb catalog) can match on them.
+attributes:
+  event:
+    labels: [event]
+    json: [event]
+  error_code:
+    labels: [error_code]
+    json: [errorCode, error_code]
+  trace_id:
+    labels: [trace_id]
+    json: [traceId, trace_id]
+
+# Levels are lower-cased; these spellings are folded into debug, info, warn, error or fatal.
+levels:
+  trace: debug
+  warning: warn
+  err: error
+  critical: fatal

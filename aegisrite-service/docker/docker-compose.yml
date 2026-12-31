@@ -1,0 +1,1284 @@
+# Aegis on Docker, locally. Every setting comes from the .env file at the repository root;
+# nothing falls back to a built-in value. From the repository root:
+#
+#   make up
+#   (or: docker compose --env-file .env -f docker/docker-compose.yml up --build -d --wait)
+#
+# starts thirteen containers: database, redis (sign-in sessions), kafka (the event bus, decision
+# G2), core (Temporal, storing its data in the same PostgreSQL), opa (the decision gate),
+# backend (the API), worker (incident workflows, approvals and the executor), signals (product
+# logs in, decision G1), web (the console, built from the aegisrite-web repository beside this
+# one), and the knowledge base (decision G11): kb-api, kb-worker, qdrant and tei. One-shots run
+# once and exit: keygen creates any missing key in .secrets/, kafka-init the topics, kb-db-init
+# kb's database and role, kb-migrate its schema. `make kb-load` then indexes a product's pack.
+# Optional extras: `make up PROFILE=tools` adds the Core web UI and kafka-ui; `make sdlc-up` adds the SDLC
+# service (profile `sdlc`, docker/README.md). Every image is pinned.
+name: aegis
+
+# The knowledge base's settings, shared by kb-migrate, kb-api and kb-worker. Every address is
+# a base URL from .env; kb's routes are fixed in its code.
+x-kb-env: &kb-env
+  AEGIS_KB_ENV: ${KB_ENV:?set KB_ENV in .env}
+  AEGIS_KB_LOG_LEVEL: ${KB_LOG_LEVEL:?set KB_LOG_LEVEL in .env}
+  AEGIS_KB_DATABASE_URL: postgresql+asyncpg://${KB_DB_USER:-aegis_kb}:${KB_DB_PASSWORD:?set KB_DB_PASSWORD in .env}@${POSTGRES_HOST:?set POSTGRES_HOST in .env}:${POSTGRES_PORT:?set POSTGRES_PORT in .env}/${KB_DB_NAME:?set KB_DB_NAME in .env}?ssl=${POSTGRES_SSLMODE:-disable}
+  # kb's migrations run as the database's owner: the application's role by default (KB_MIGRATION_DB_USER / _PASSWORD name another)
+  AEGIS_KB_MIGRATION_DATABASE_URL: postgresql+asyncpg://${KB_MIGRATION_DB_USER:-${POSTGRES_USER:?set POSTGRES_USER in .env}}:${KB_MIGRATION_DB_PASSWORD:-${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}}@${POSTGRES_HOST}:${POSTGRES_PORT}/${KB_DB_NAME}?ssl=${POSTGRES_SSLMODE:-disable}
+  # The CA file asyncpg checks the server's certificate against when POSTGRES_SSLMODE=verify-full (empty: the system's).
+  PGSSLROOTCERT: ${POSTGRES_SSLROOTCERT:-}
+  # The schema of kb's metadata tables (empty: ai) and, with pgvector, of its vector tables (empty: public). Set it to share
+  # one database between environments.
+  AEGIS_KB_DB_SCHEMA: ${KB_DB_SCHEMA:-}
+  AEGIS_KB_PGVECTOR_SCHEMA: ${KB_DB_SCHEMA:-public}
+  AEGIS_KB_QDRANT_URL: ${KB_QDRANT_BASE_URL:-}
+  AEGIS_KB_EMBED_URL: ${KB_EMBED_BASE_URL:?set KB_EMBED_BASE_URL in .env}
+  AEGIS_KB_EMBED_MODEL: ${KB_EMBED_MODEL:?set KB_EMBED_MODEL in .env}
+  AEGIS_KB_EMBED_VERSION: ${KB_EMBED_VERSION:?set KB_EMBED_VERSION in .env}
+  AEGIS_KB_EMBED_DIM: ${KB_EMBED_DIM:?set KB_EMBED_DIM in .env}
+  AEGIS_KB_RERANK_ENABLED: ${KB_RERANK_ENABLED:?set KB_RERANK_ENABLED in .env}
+  AEGIS_KB_MIN_DENSE_SCORE: ${KB_MIN_DENSE_SCORE:?set KB_MIN_DENSE_SCORE in .env}
+  AEGIS_KB_JWT_SECRET: ${KB_JWT_SECRET:?set KB_JWT_SECRET in .env}
+  AEGIS_KB_JWT_ISSUER: ${KB_JWT_ISSUER:?set KB_JWT_ISSUER in .env}
+  AEGIS_KB_JWT_AUDIENCE: ${KB_JWT_AUDIENCE:?set KB_JWT_AUDIENCE in .env}
+  # Paths inside the container: the packs are mounted read-only at /packs. Each product's
+  # vocabulary comes from its own pack, stored by make kb-load (decision G37).
+  AEGIS_KB_FS_ALLOWED_ROOTS: '["/packs"]'
+  # Provider selection (services/kb/README.md): which vector database, embedder, reranker and
+  # object store kb uses, from .env like everything else. This stack ships Qdrant, TEI and local
+  # files; another provider's *_URL / *_API_KEY settings are in docs/guides/configuration-reference.md and
+  # docker/kb/.env.example. KB_PLUGINS may be empty, but it must be set.
+  AEGIS_KB_PLUGINS: ${KB_PLUGINS?set KB_PLUGINS in .env (empty for none)}
+  AEGIS_KB_VECTOR_BACKEND: ${KB_VECTOR_BACKEND:?set KB_VECTOR_BACKEND in .env}
+  AEGIS_KB_EMBED_BACKEND: ${KB_EMBED_BACKEND:?set KB_EMBED_BACKEND in .env}
+  AEGIS_KB_RERANK_BACKEND: ${KB_RERANK_BACKEND:?set KB_RERANK_BACKEND in .env}
+  AEGIS_KB_OBJECT_BACKEND: ${KB_OBJECT_BACKEND:?set KB_OBJECT_BACKEND in .env}
+
+services:
+  # The built-in PostgreSQL. Part of profile `internal-db`, which .env.example turns on (COMPOSE_PROFILES=internal-db) and
+  # make and scripts/update-from-images.sh turn on whenever POSTGRES_HOST=database. Leave the profile off to use an
+  # external PostgreSQL instead (docs/external-database.md); the services that wait for this one then simply don't.
+  database:
+    profiles: ["internal-db"]
+    image: pgvector/pgvector:0.8.0-pg16
+    container_name: aegis-database
+    restart: unless-stopped
+    mem_limit: 1g
+    cpus: 1.0
+    # `sdlc-net` too, so the SDLC service (which is not on `default`, see the SDLC block) reaches its database
+    networks:
+      - default
+      - sdlc-net
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:?set POSTGRES_HOST_PORT in .env}:5432"
+    volumes:
+      - database_data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP (-h 127.0.0.1): on a new volume the image first runs a temporary server that listens
+      # on its local socket only, so a check without -h reports healthy before the real server is up.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Console sign-in sessions (decision E3, revised). Redis deletes ended sessions by itself;
+  # the append-only file keeps sessions across a restart, so restarting Redis signs nobody out.
+  # 7.2 is the last BSD-licensed Redis line.
+  redis:
+    image: redis:7.2.6-alpine
+    container_name: aegis-redis
+    restart: unless-stopped
+    mem_limit: 192m
+    cpus: 0.5
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    command:
+      - sh
+      - -c
+      - exec redis-server --requirepass "$$REDIS_PASSWORD" --appendonly yes --maxmemory 128mb --maxmemory-policy noeviction
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:?set REDIS_HOST_PORT in .env}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # The event bus (decision G2): Apache Kafka, one broker in KRaft mode (no ZooKeeper). Inside
+  # the network it is kafka:29092; from this machine, localhost:KAFKA_PORT. Topics are never
+  # created on first use: kafka-init creates each one with its retention.
+  kafka:
+    image: apache/kafka:3.8.1
+    container_name: aegis-kafka
+    restart: unless-stopped
+    mem_limit: 1g
+    cpus: 1.0
+    environment:
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:?set KAFKA_CLUSTER_ID in .env}
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:${KAFKA_PORT:?set KAFKA_PORT in .env}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    ports:
+      - "127.0.0.1:${KAFKA_PORT}:9092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:29092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  # Creates the detections topic once, idempotently, then exits. Each registered product's raw,
+  # normalised, dead-letter and candidates topics are made by the signals service when it first
+  # handles the product (story M-04). Retention comes from .env.
+  kafka-init:
+    image: apache/kafka:3.8.1
+    container_name: aegis-kafka-init
+    restart: "no"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      DETECTIONS_TOPIC: ${DETECTIONS_TOPIC:?set DETECTIONS_TOPIC in .env}
+      KAFKA_TOPIC_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS:?set KAFKA_TOPIC_PARTITIONS in .env}
+      KAFKA_TOPIC_REPLICATION: ${KAFKA_TOPIC_REPLICATION:?set KAFKA_TOPIC_REPLICATION in .env}
+      SIGNALS_NORM_RETENTION_HOURS: ${SIGNALS_NORM_RETENTION_HOURS:?set SIGNALS_NORM_RETENTION_HOURS in .env}
+    volumes:
+      - ./kafka/create-topics.sh:/create-topics.sh:ro
+    entrypoint: ["sh", "/create-topics.sh"]
+
+  # Core is Temporal. It keeps its data in its own two databases on the Aegis PostgreSQL and
+  # creates them on first start. auto-setup is for local use only; staging and production run
+  # Core on a separate PostgreSQL cluster (TRD 4.2). 1.29.7 is the last auto-setup release.
+  core:
+    image: temporalio/auto-setup:1.29.7
+    container_name: aegis-core
+    restart: unless-stopped
+    mem_limit: 768m
+    cpus: 1.0
+    depends_on:
+      database:
+        condition: service_healthy
+        required: false
+    environment:
+      DB: postgres12
+      DB_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_SEEDS: ${POSTGRES_HOST:-database}
+      # Core's own role (default: the application's). With separate roles db-init made it and the two databases, so Core
+      # need not create them (CORE_SKIP_DB_CREATE=true); it still creates their tables.
+      POSTGRES_USER: ${CORE_DB_USER:-${POSTGRES_USER}}
+      POSTGRES_PWD: ${CORE_DB_PASSWORD:-${POSTGRES_PASSWORD}}
+      SKIP_DB_CREATE: ${CORE_SKIP_DB_CREATE:-false}
+      DBNAME: ${CORE_DB:?set CORE_DB in .env}
+      VISIBILITY_DBNAME: ${CORE_VISIBILITY_DB:?set CORE_VISIBILITY_DB in .env}
+      DEFAULT_NAMESPACE: ${CORE_NAMESPACE:?set CORE_NAMESPACE in .env}
+      DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
+      TEMPORAL_ADDRESS: core:7233
+      TEMPORAL_CLI_ADDRESS: core:7233
+      # Read by core/pg-tls.sh, which turns them into Temporal's own TLS settings (disable: none).
+      POSTGRES_SSLMODE: ${POSTGRES_SSLMODE:-disable}
+      POSTGRES_SSLROOTCERT: ${POSTGRES_SSLROOTCERT:-}
+    entrypoint: ["/bin/bash", "/etc/temporal/pg-tls.sh"]
+    command: ["autosetup"]
+    ports:
+      - "127.0.0.1:${CORE_GRPC_PORT:?set CORE_GRPC_PORT in .env}:7233"
+    volumes:
+      - ./core/dynamicconfig:/etc/temporal/config/dynamicconfig:ro
+      - ./core/pg-tls.sh:/etc/temporal/pg-tls.sh:ro
+      - ../.secrets/db:/run/secrets/db:ro
+    # Healthy once the namespace exists, so workers never poll a namespace that isn't there.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - temporal operator namespace describe --namespace "$${DEFAULT_NAMESPACE}" --address core:7233 > /dev/null 2>&1
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+
+  # The decision gate. Loads only the policies, not their tests or test data.
+  opa:
+    # The -debug variant includes a shell, which the healthcheck needs; the plain image has none.
+    image: openpolicyagent/opa:1.0.0-debug
+    container_name: aegis-opa
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    command:
+      - run
+      - --server
+      - --addr=:8181
+      - --log-level=error
+      - /policies/aegis
+    ports:
+      - "127.0.0.1:${OPA_PORT:?set OPA_PORT in .env}:8181"
+    volumes:
+      - ../policies:/policies:ro
+    healthcheck:
+      # A GET: OPA's /health answers only GET, and wget --spider sends HEAD, which OPA refuses
+      # with 405, so the container never became healthy and `make up` timed out (review E2E-01).
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8181/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    image: ${AEGIS_IMAGE_REGISTRY:-}aegis-backend:${AEGIS_IMAGE_TAG:-local}
+    container_name: aegis-backend
+    restart: unless-stopped
+    # Docker Desktop defines this name; a Linux host does not (the map's RiteSync UI probe uses it). The map's Loki box reads
+    # Loki at http://loki:3100 over the dedicated network `aegis-loki` (docker/observability), which Loki no longer
+    # publishes on the Docker bridge address.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      - aegis-loki
+    mem_limit: 512m
+    cpus: 1.0
+    depends_on:
+      database:
+        condition: service_healthy
+        required: false
+      core:
+        condition: service_healthy
+      opa:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      keygen:
+        condition: service_completed_successfully
+    # The backend reads all of its settings from .env.
+    env_file:
+      - ../.env
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:?set BACKEND_PORT in .env}:8000"
+    # The keys keygen made in .secrets/; the backend publishes the action-signing key's public half.
+    volumes:
+      - ../.secrets:/run/secrets/aegis:ro
+      - ../.secrets/db:/run/secrets/db:ro
+
+  # Runs incident workflows, the planning agent, approvals and the executor; same image as
+  # the backend. It starts after the backend is healthy, because the backend applies
+  # migrations and loads packs. It signs action tokens with the key in .secrets/.
+  worker:
+    image: ${AEGIS_IMAGE_REGISTRY:-}aegis-backend:${AEGIS_IMAGE_TAG:-local}
+    container_name: aegis-worker
+    restart: unless-stopped
+    # Docker Desktop defines this name; a Linux host does not (the map's RiteSync UI probe uses it). The map's Loki box reads
+    # Loki at http://loki:3100 over the dedicated network `aegis-loki` (docker/observability), which Loki no longer
+    # publishes on the Docker bridge address.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      - aegis-loki
+    mem_limit: 512m
+    cpus: 1.0
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      backend:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    volumes:
+      - ../.secrets:/run/secrets/aegis:ro
+      - ../.secrets/db:/run/secrets/db:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - python -c "import os, urllib.request as u; u.urlopen('http://localhost:%s/' % os.environ['WORKER_METRICS_PORT'], timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # Celery (the user's call, 21 Oct): housekeeping, on the same Redis as sign-in sessions. The worker
+  # runs the tasks; beat starts them on schedule (the retention purge, 01:30 UTC; the Teams and
+  # email notifications, every 15 seconds).
+  # Same image as the backend; they start after it, which applies the migrations.
+  celery-worker:
+    image: ${AEGIS_IMAGE_REGISTRY:-}aegis-backend:${AEGIS_IMAGE_TAG:-local}
+    container_name: aegis-celery-worker
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    command: ["celery", "-A", "app.celery_app", "worker", "--loglevel=INFO", "--concurrency=1"]
+    depends_on:
+      backend:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    # Opens the notification boxes' secrets (the Teams webhook, the SMTP password).
+    volumes:
+      - ../.secrets:/run/secrets/aegis:ro
+      - ../.secrets/db:/run/secrets/db:ro
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.celery_app inspect ping --timeout 5 | grep -q pong"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+
+  celery-beat:
+    image: ${AEGIS_IMAGE_REGISTRY:-}aegis-backend:${AEGIS_IMAGE_TAG:-local}
+    container_name: aegis-celery-beat
+    restart: unless-stopped
+    # Beat itself uses about 100 MB; its health check imports the whole app in a second process, so
+    # 128 MB was killed (OOM) about once a minute: the container restarted over a thousand times.
+    mem_limit: 256m
+    cpus: 0.25
+    command:
+      ["celery", "-A", "app.celery_app", "beat", "--loglevel=INFO", "--schedule", "/tmp/celerybeat-schedule"]
+    depends_on:
+      celery-worker:
+        condition: service_started
+    env_file:
+      - ../.env
+    # Not the image's own check, which asks the API on port 8000: beat serves none. Healthy when
+    # it reaches Redis and has written its schedule.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import glob, sys; from app.celery_app import celery_app;
+          c = celery_app.connection(); c.ensure_connection(max_retries=1); c.release();
+          sys.exit(0 if glob.glob('/tmp/celerybeat-schedule*') else 1)"
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+
+  # The signals service (decision G1): reads the Loki on each environment's saved System Map,
+  # redacts the lines, publishes them to Kafka, then maps and checks them (detection plan
+  # section 5; story M-04). Same image as the backend; it starts after the backend, which applies
+  # migrations. It opens the maps' secrets with the key in .secrets/.
+  signals:
+    image: ${AEGIS_IMAGE_REGISTRY:-}aegis-backend:${AEGIS_IMAGE_TAG:-local}
+    container_name: aegis-signals
+    restart: unless-stopped
+    # Docker Desktop defines this name; a Linux host does not (the map's RiteSync UI probe uses it). The map's Loki box reads
+    # Loki at http://loki:3100 over the dedicated network `aegis-loki` (docker/observability), which Loki no longer
+    # publishes on the Docker bridge address.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      - aegis-loki
+    mem_limit: 512m
+    cpus: 1.0
+    command: ["python", "-m", "app.signals"]
+    depends_on:
+      backend:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - ../.env
+    volumes:
+      # Where each Loki has been read up to, so a restart neither re-reads nor skips lines.
+      - signals_state:/var/lib/aegis-signals
+      - ../.secrets:/run/secrets/aegis:ro
+      - ../.secrets/db:/run/secrets/db:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - python -c "import os, urllib.request as u; u.urlopen('http://localhost:%s/' % os.environ['SIGNALS_METRICS_PORT'], timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # The console, built from the aegisrite-web repository (AEGIS_WEB_DIR, beside this one). Its
+  # nginx serves it and passes /api to the backend, so the browser talks to one origin.
+  web:
+    build:
+      context: ${AEGIS_WEB_DIR:?set AEGIS_WEB_DIR in .env}
+    image: ${AEGIS_WEB_IMAGE_REGISTRY:-}aegis-web:${AEGIS_WEB_IMAGE_TAG:-${AEGIS_IMAGE_TAG:-local}}
+    container_name: aegis-web
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      AEGIS_BACKEND: http://backend:8000
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:?set FRONTEND_PORT in .env}:8080"
+
+  # --- Optional: make up PROFILE=tools ---
+
+  core-ui:
+    profiles: ["tools"]
+    image: temporalio/ui:2.54.1
+    container_name: aegis-core-ui
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    depends_on:
+      core:
+        condition: service_healthy
+    environment:
+      TEMPORAL_ADDRESS: core:7233
+      TEMPORAL_CORS_ORIGINS: http://localhost:${CORE_UI_PORT:?set CORE_UI_PORT in .env}
+    ports:
+      - "127.0.0.1:${CORE_UI_PORT}:8080"
+
+  # Browse topics and messages (decision G2).
+  kafka-ui:
+    profiles: ["tools"]
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: aegis-kafka-ui
+    restart: unless-stopped
+    mem_limit: 384m
+    cpus: 0.5
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: aegis
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    ports:
+      - "127.0.0.1:${KAFKA_UI_PORT:?set KAFKA_UI_PORT in .env}:8080"
+
+  # --- The knowledge base (story 18, decision G11) ---
+  # The catalog, runbooks and past incidents, searched by similarity for the Detect agent.
+  # The backend and worker don't wait for it: when it is down, or tei is still downloading
+  # its model on first start, their knowledge tools answer from the catalog files and Postgres.
+
+  # kb's own database and role on the shared PostgreSQL. Safe to run on every start.
+  # Only with the built-in database (profile internal-db): on an external PostgreSQL `make db-init` (or the DBA) made kb's
+  # database and role, and kb-migrate starts without this job.
+  kb-db-init:
+    profiles: ["internal-db"]
+    image: pgvector/pgvector:0.8.0-pg16
+    container_name: aegis-kb-db-init
+    restart: "no"
+    depends_on:
+      database:
+        condition: service_healthy
+        required: false
+    environment:
+      PGHOST: ${POSTGRES_HOST:?set POSTGRES_HOST in .env}
+      PGPORT: ${POSTGRES_PORT:?set POSTGRES_PORT in .env}
+      PGUSER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+      PGSSLMODE: ${POSTGRES_SSLMODE:-disable}
+      PGSSLROOTCERT: ${POSTGRES_SSLROOTCERT:-}
+      KB_DB_NAME: ${KB_DB_NAME:?set KB_DB_NAME in .env}
+      KB_DB_USER: ${KB_DB_USER:-aegis_kb}
+      KB_DB_PASSWORD: ${KB_DB_PASSWORD:?set KB_DB_PASSWORD in .env}
+    volumes:
+      - ./kb/init-shared-database.sh:/init-shared-database.sh:ro
+      - ../.secrets/db:/run/secrets/db:ro
+    entrypoint: ["sh", "/init-shared-database.sh"]
+
+  # `make db-init`: prepares an EXTERNAL PostgreSQL (databases, aegis_kb, aegis_sdlc) with the POSTGRES_USER login; not
+  # part of `make up`. Safe to re-run (docs/external-database.md).
+  db-init:
+    profiles: ["db-init"]
+    # Only its client programs are used, so any recent PostgreSQL image will do; a newer client talks to an older server.
+    image: postgres:18
+    container_name: aegis-db-init
+    restart: "no"
+    environment:
+      PGHOST: ${POSTGRES_HOST:?set POSTGRES_HOST in .env}
+      PGPORT: ${POSTGRES_PORT:?set POSTGRES_PORT in .env}
+      # The admin login (the DBA's), used by nothing but this job and restore-external.sh. Empty: single-login mode, the
+      # application's own login is also the admin.
+      PGUSER: ${DB_ADMIN_USER:-${POSTGRES_USER:?set POSTGRES_USER in .env}}
+      PGPASSWORD: ${DB_ADMIN_PASSWORD:-${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      CORE_DB_USER: ${CORE_DB_USER:-}
+      CORE_DB_PASSWORD: ${CORE_DB_PASSWORD:-}
+      PGSSLMODE: ${POSTGRES_SSLMODE:-disable}
+      PGSSLROOTCERT: ${POSTGRES_SSLROOTCERT:-}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+      CORE_DB: ${CORE_DB:?set CORE_DB in .env}
+      CORE_VISIBILITY_DB: ${CORE_VISIBILITY_DB:?set CORE_VISIBILITY_DB in .env}
+      KB_DB_NAME: ${KB_DB_NAME:?set KB_DB_NAME in .env}
+      KB_DB_USER: ${KB_DB_USER:-aegis_kb}
+      KB_DB_PASSWORD: ${KB_DB_PASSWORD:?set KB_DB_PASSWORD in .env}
+      KB_MIGRATION_DB_USER: ${KB_MIGRATION_DB_USER:-}
+      KB_MIGRATION_DB_PASSWORD: ${KB_MIGRATION_DB_PASSWORD:-}
+      KB_VECTOR_BACKEND: ${KB_VECTOR_BACKEND:-}
+      SDLC_DB_NAME: ${SDLC_DB_NAME:-aegis_sdlc}
+      SDLC_DB_USER: ${SDLC_DB_USER:-aegis_sdlc}
+      SDLC_DB_PASSWORD: ${SDLC_DB_PASSWORD:-}
+    volumes:
+      - ./db/init-external.sh:/init/init-external.sh:ro
+      - ../.secrets/db:/run/secrets/db:ro
+    entrypoint: ["sh", "/init/init-external.sh"]
+
+  # The knowledge base's vector store when KB_VECTOR_BACKEND=qdrant (the default): profile `qdrant`, on by default through
+  # COMPOSE_PROFILES and make. With KB_VECTOR_BACKEND=pgvector the vectors live in the knowledge base's PostgreSQL
+  # database and this container is not needed.
+  qdrant:
+    profiles: ["qdrant"]
+    image: qdrant/qdrant:v1.19.1
+    container_name: aegis-qdrant
+    restart: unless-stopped
+    mem_limit: 1g
+    ports:
+      - "127.0.0.1:${QDRANT_HOST_PORT:?set QDRANT_HOST_PORT in .env}:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Embeddings on CPU (the target servers have no GPU); nothing leaves this machine. Batch
+  # tokens are capped at 2,048: kb's chunks are at most ~800 tokens, and TEI's default warms up
+  # for 16,384, which needs gigabytes of memory.
+  tei:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.9
+    container_name: aegis-tei
+    restart: unless-stopped
+    mem_limit: ${KB_TEI_MEM:?set KB_TEI_MEM in .env}
+    command:
+      - --model-id
+      - ${KB_EMBED_MODEL:?set KB_EMBED_MODEL in .env}
+      - --auto-truncate
+      - --max-client-batch-size
+      - "64"
+      - --max-batch-tokens
+      - "2048"
+    volumes:
+      - tei_cache:/data
+    # The first start downloads the model (about 2 GB for bge-m3) into tei_cache; that can take
+    # many minutes, so failed checks don't count for the first 30. Once cached, it starts in
+    # seconds, and it is healthy as soon as it answers.
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/80' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 60
+      start_period: 30m
+
+  kb-migrate:
+    build:
+      context: ../services/kb
+      # the shared redaction library (decision G3)
+      additional_contexts:
+        redaction: ../sdk/redaction
+        vaultstart: ../sdk/vault-start # the start command that reads secrets from OCI Vault
+    image: ${AEGIS_IMAGE_REGISTRY:-}aegis-kb:${AEGIS_IMAGE_TAG:-local}
+    container_name: aegis-kb-migrate
+    restart: "no"
+    command: ["migrate"]
+    healthcheck:
+      disable: true
+    environment: *kb-env
+    volumes:
+      - ../.secrets/db:/run/secrets/db:ro
+    depends_on:
+      kb-db-init:
+        condition: service_completed_successfully
+        required: false
+
+  kb-api:
+    build:
+      context: ../services/kb
+      additional_contexts:
+        redaction: ../sdk/redaction
+        vaultstart: ../sdk/vault-start # the start command that reads secrets from OCI Vault
+    image: ${AEGIS_IMAGE_REGISTRY:-}aegis-kb:${AEGIS_IMAGE_TAG:-local}
+    container_name: aegis-kb-api
+    restart: unless-stopped
+    mem_limit: 768m
+    command: ["serve", "--port", "8000"]
+    environment: *kb-env
+    ports:
+      - "127.0.0.1:${KB_HOST_PORT:?set KB_HOST_PORT in .env}:8000"
+    volumes:
+      - ../packs:/packs:ro
+      - kb_objects:/data/objects
+      - ../.secrets/db:/run/secrets/db:ro
+    depends_on:
+      kb-migrate:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_healthy
+        required: false
+      tei:
+        condition: service_healthy
+
+  # Syncs the packs' file sources (the runbooks) into the index.
+  kb-worker:
+    build:
+      context: ../services/kb
+      additional_contexts:
+        redaction: ../sdk/redaction
+        vaultstart: ../sdk/vault-start # the start command that reads secrets from OCI Vault
+    image: ${AEGIS_IMAGE_REGISTRY:-}aegis-kb:${AEGIS_IMAGE_TAG:-local}
+    container_name: aegis-kb-worker
+    restart: unless-stopped
+    mem_limit: 768m
+    command: ["worker"]
+    healthcheck:
+      # The image's check probes the API port and the worker serves no HTTP, so this one checks that the container's
+      # main process (pid 1) is still the worker. `compose up --wait` also refuses a service whose check is disabled.
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0 if open('/proc/1/cmdline', 'rb').read().rstrip(bytes(1)).endswith(b'worker') else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    environment: *kb-env
+    volumes:
+      - ../packs:/packs:ro
+      - kb_objects:/data/objects
+      - ../.secrets/db:/run/secrets/db:ro
+    depends_on:
+      kb-migrate:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_healthy
+        required: false
+      tei:
+        condition: service_healthy
+
+  # --- One-off, before the backend starts ---
+
+  # Creates the keys Aegis needs in .secrets/, each only if it is missing, readable only by the
+  # backend's user: the Ed25519 key that signs action tokens (decision E5) and the key that
+  # encrypts the System Maps' secrets. An existing key is never replaced. With
+  # APP_ENV=production it creates nothing and fails if one is missing: there, keys come from
+  # the secret store.
+  keygen:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    image: ${AEGIS_IMAGE_REGISTRY:-}aegis-backend:${AEGIS_IMAGE_TAG:-local}
+    container_name: aegis-keygen
+    user: root
+    env_file:
+      - ../.env
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        prod=$$(python -c "from app.core.config import settings; print(int(settings.is_production))")
+        need() { [ -s "/out/$$1" ] && return 1; [ "$$prod" = 0 ] && return 0; echo "Missing .secrets/$$1 in production" >&2; exit 1; }
+        if need action-signing.pem; then python -m app.cli generate-signing-key --out /out/action-signing.pem; fi
+        if need integrations.key; then python -m app.integrations.secrets new-key > /out/integrations.key; fi
+        chown 10001 /out/action-signing.pem /out/integrations.key
+        chmod 600 /out/action-signing.pem /out/integrations.key
+        echo "Keys ready in .secrets/"
+    volumes:
+      - ../.secrets:/out
+
+  # --- The SDLC service, the Coding agent (profile `sdlc`; `make sdlc-up`) ---
+  # Turns an approved code fix into a tested GitHub pull request (project-management/sdlc-service/). A separate component
+  # that Aegis reaches only through its signed API; both sides publish an Ed25519 key set at /.well-known/jwks.json.
+  # Off by default: `make up` is unchanged. Enabling it, the Docker socket group and the networks: docker/README.md,
+  # "SDLC Service". Its settings are SDLC_* in the service's own containers, built below from the SDLC_* values in .env.
+  # Every one has a default here except the secrets (SDLC_DB_PASSWORD, SDLC_SANDBOX_TOKEN), which the service refuses to
+  # start without, so a stack that never enables the profile needs nothing in .env.
+  #
+  # ISOLATION FROM AEGIS (docker/README.md, "Networks"): the SDLC services are on `sdlc-net`, not on `default`, so the Aegis
+  # backend cannot reach sdlc-api (or sdlc-redis) except through the Public API gateway, which is on both. The service has its
+  # own Redis (sdlc-redis, own password) and, by default, calls Aegis only through the gateway and registers the gateway, not
+  # Aegis, as its client. The direct Aegis <-> service wiring is a development shortcut: docker/docker-compose.sdlc-direct.yml
+  # (`make sdlc-up` adds it). Never use it where the gateway is deployed.
+  #
+  # THE DOCKER SOCKET: of the SDLC services only sdlc-docker-proxy mounts it (read-only, no port, on an internal network
+  # shared with sandboxd only). sdlc-sandboxd is user 10001 with no extra group and reaches Docker through the proxy.
+
+  # The SDLC service's own Redis: the Celery queue and results of the service and the gateway's replay and counter keys.
+  # Aegis's Redis (above) holds sign-in sessions and must not be shared with the component that runs the code being
+  # changed, so this is a separate instance with its own password (SDLC_REDIS_PASSWORD) and its own volume. It publishes no
+  # port and is on `sdlc-net` only: Aegis's containers cannot reach it. An empty password: it refuses to start.
+  # It speaks TLS only (there is no plain port); its clients check its certificate against the CA sdlc-redis-init made.
+  sdlc-redis:
+    profiles: ["sdlc", "sdlc-gateway"]
+    image: redis:7.2.6-alpine
+    container_name: aegis-sdlc-redis
+    restart: unless-stopped
+    user: "999:1000" # the image's redis user
+    mem_limit: 192m
+    cpus: 0.5
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      REDIS_PASSWORD: ${SDLC_REDIS_PASSWORD:-}
+    command:
+      - sh
+      - -c
+      - |
+        [ -n "$$REDIS_PASSWORD" ] || { echo "set SDLC_REDIS_PASSWORD in .env (its own password, not REDIS_PASSWORD)" >&2; exit 1; }
+        exec redis-server --requirepass "$$REDIS_PASSWORD" --appendonly yes --maxmemory 128mb --maxmemory-policy noeviction \
+          --port 0 --tls-port 6379 --tls-auth-clients no --tls-ca-cert-file /tls/ca/ca.pem \
+          --tls-cert-file /tls/server/redis.pem --tls-key-file /tls/server/redis.key
+    networks:
+      - sdlc-net
+    depends_on:
+      sdlc-redis-init:
+        condition: service_completed_successfully
+    volumes:
+      - sdlc_redis_data:/data
+      - sdlc_redis_tls:/tls/server:ro
+      - sdlc_redis_ca:/tls/ca:ro
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --tls --cacert /tls/ca/ca.pem --sni sdlc-redis -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Gets sdlc-redis's volumes ready, on every start. The data volume belongs to Redis's own user (999), which it runs as. Its
+  # certificate is made once: a private CA (whose key is never written, so nothing else can be signed with it) and a
+  # certificate for the name `sdlc-redis`, both for ten years. Clients get the CA's volume only. To make new ones: stop the
+  # SDLC containers, remove the volumes sdlc_redis_tls and sdlc_redis_ca, and start again.
+  sdlc-redis-init:
+    profiles: ["sdlc", "sdlc-gateway"]
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    image: ${AEGIS_IMAGE_REGISTRY:-}aegis-backend:${AEGIS_IMAGE_TAG:-local}
+    container_name: aegis-sdlc-redis-init
+    restart: "no"
+    user: root
+    network_mode: none
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      disable: true
+    entrypoint: ["python", "/init-redis.py"]
+    command: ["/tls/ca", "/tls/server", "/data"]
+    volumes:
+      - ./sdlc/init-redis.py:/init-redis.py:ro
+      - sdlc_redis_ca:/tls/ca
+      - sdlc_redis_tls:/tls/server
+      - sdlc_redis_data:/data
+
+  # The service's own database and role on the shared PostgreSQL. Safe to run on every start.
+  sdlc-db-init:
+    profiles: ["sdlc"]
+    image: pgvector/pgvector:0.8.0-pg16
+    container_name: aegis-sdlc-db-init
+    restart: "no"
+    networks:
+      - sdlc-net
+    depends_on:
+      database:
+        condition: service_healthy
+        required: false
+    environment:
+      PGHOST: ${POSTGRES_HOST:?set POSTGRES_HOST in .env}
+      PGPORT: ${POSTGRES_PORT:?set POSTGRES_PORT in .env}
+      PGUSER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+      PGSSLMODE: ${POSTGRES_SSLMODE:-disable}
+      PGSSLROOTCERT: ${POSTGRES_SSLROOTCERT:-}
+      SDLC_DB_NAME: ${SDLC_DB_NAME:-aegis_sdlc}
+      SDLC_DB_USER: ${SDLC_DB_USER:-aegis_sdlc}
+      SDLC_DB_PASSWORD: ${SDLC_DB_PASSWORD:-}
+    volumes:
+      - ./sdlc/init-database.sh:/init-database.sh:ro
+      - ../.secrets/db:/run/secrets/db:ro
+    entrypoint: ["sh", "/init-database.sh"]
+
+  # Creates the service's signing key in .secrets/sdlc/ if it is missing, readable only by the service's user (10001);
+  # never replaces one. The service gets only that folder, not Aegis's own keys. With SDLC_APP_ENV=production it creates
+  # nothing and fails if the key is missing: there, keys come from the secret store.
+  sdlc-keygen:
+    profiles: ["sdlc"]
+    build: &sdlc-build
+      context: ${SDLC_SERVICE_DIR:-../../SDLC-Service}
+      target: runtime
+    image: aegis-sdlc:local
+    container_name: aegis-sdlc-keygen
+    restart: "no"
+    user: root
+    healthcheck:
+      disable: true
+    environment:
+      SDLC_APP_ENV: ${SDLC_APP_ENV:-local}
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        key=/out/sdlc/sdlc-signing.pem
+        mkdir -p /out/sdlc
+        if [ ! -s "$$key" ]; then
+          if [ "$$SDLC_APP_ENV" = production ]; then echo "Missing .secrets/sdlc/sdlc-signing.pem in production" >&2; exit 1; fi
+          aegis-sdlc generate-signing-key --out "$$key"
+        fi
+        chown -R 10001:10001 /out/sdlc
+        chmod 700 /out/sdlc
+        chmod 600 "$$key"
+        echo "SDLC key ready in .secrets/sdlc/"
+    volumes:
+      - ../.secrets:/out
+
+  # Applies the service's migrations as aegis_sdlc, then exits.
+  sdlc-migrate:
+    profiles: ["sdlc"]
+    build: *sdlc-build
+    image: aegis-sdlc:local
+    container_name: aegis-sdlc-migrate
+    restart: "no"
+    command: ["migrate"]
+    healthcheck:
+      disable: true
+    networks:
+      - sdlc-net
+    environment: &sdlc-env
+      SDLC_APP_ENV: ${SDLC_APP_ENV:-local}
+      SDLC_DATABASE_URL: postgresql+asyncpg://${SDLC_DB_USER:-aegis_sdlc}:${SDLC_DB_PASSWORD:-}@${POSTGRES_HOST:?set POSTGRES_HOST in .env}:${POSTGRES_PORT:?set POSTGRES_PORT in .env}/${SDLC_DB_NAME:-aegis_sdlc}?ssl=${POSTGRES_SSLMODE:-disable}
+      PGSSLROOTCERT: ${POSTGRES_SSLROOTCERT:-}
+      # its own Redis (sdlc-redis, SDLC_REDIS_PASSWORD), never Aegis's; the database index separates the queue from the gateway's keys
+      SDLC_REDIS_URL: rediss://:${SDLC_REDIS_PASSWORD:-}@${SDLC_REDIS_HOST:-sdlc-redis}:${SDLC_REDIS_PORT:-6379}/${SDLC_REDIS_DB:-1}?ssl_cert_reqs=required&ssl_check_hostname=true&ssl_ca_certs=${SDLC_REDIS_CA_FILE:-/run/sdlc-redis-ca/ca.pem}
+      SDLC_SIGNING_KEY_FILE: /run/secrets/sdlc/sdlc-signing.pem
+      SDLC_SIGNING_KEY_ID: ${SDLC_SIGNING_KEY_ID:-sdlc-1}
+      # `iss` on what the service signs and the `aud` it requires on what it receives; Aegis puts the same value in `aud`
+      # when it calls the service (SDLC_SERVICE_ID in Aegis's settings)
+      SDLC_SERVICE_ID: ${SDLC_SERVICE_ID:-aegis-sdlc}
+      # where the service's adapter calls (the approval check, the work context, the LLM gateway): the Public API gateway,
+      # which forwards to Aegis. SDLC_AEGIS_BASE_URL in .env is where the GATEWAY finds Aegis, so it is not used here.
+      # The direct overlay (docker-compose.sdlc-direct.yml, development only) points this at Aegis's backend instead.
+      SDLC_AEGIS_BASE_URL: ${SDLC_VIA_GATEWAY_URL:-http://sdlc-public-api:8080}
+      # the `aud` of those calls: the gateway's id (the gateway requires its own id as `aud`)
+      SDLC_AEGIS_AUDIENCE: ${SDLC_PUBLIC_API_SERVICE_ID:-public-api}
+      SDLC_SANDBOX_URL: http://sdlc-sandboxd:8080
+      SDLC_SANDBOX_TOKEN: ${SDLC_SANDBOX_TOKEN:-}
+      SDLC_SANDBOX_ALLOW_FIXTURES: ${SDLC_SANDBOX_ALLOW_FIXTURES:-false}
+      # the GitHub App (story 08b; SDLC-Service repo README, "GitHub App"). Empty means not configured: the local no-op host
+      # outside production, no publisher in production. The private key is a file under .secrets/sdlc/ (mounted read-only),
+      # never an environment value; the webhook secret is the only secret here, and has no default.
+      SDLC_GITHUB_APP_ID: ${SDLC_GITHUB_APP_ID:-}
+      SDLC_GITHUB_APP_PRIVATE_KEY_FILE: ${SDLC_GITHUB_APP_PRIVATE_KEY_FILE:-}
+      SDLC_GITHUB_WEBHOOK_SECRET: ${SDLC_GITHUB_WEBHOOK_SECRET:-}
+      SDLC_GITHUB_API_URL: ${SDLC_GITHUB_API_URL:-https://api.github.com}
+      SDLC_GITHUB_DRAFT_PR: ${SDLC_GITHUB_DRAFT_PR:-false}
+      SDLC_GITHUB_PR_LABELS: ${SDLC_GITHUB_PR_LABELS:-aegis-sdlc}
+      SDLC_GITHUB_REQUIRE_PROTECTED_BASE: ${SDLC_GITHUB_REQUIRE_PROTECTED_BASE:-true}
+      SDLC_GITHUB_REVIEW_TRIGGERS_REWORK: ${SDLC_GITHUB_REVIEW_TRIGGERS_REWORK:-false}
+    depends_on:
+      sdlc-db-init:
+        condition: service_completed_successfully
+      sdlc-keygen:
+        condition: service_completed_successfully
+    volumes:
+      - ../.secrets/sdlc:/run/secrets/sdlc:ro
+      - sdlc_redis_ca:/run/sdlc-redis-ca:ro
+      - ../.secrets/db:/run/secrets/db:ro
+
+  # Registers the Public API gateway as the service's client (its id is the `iss` of the gateway's tokens): where to POST the
+  # signed events and where to fetch the gateway's key set. Aegis is NOT registered: it cannot call the service directly.
+  # (The development overlay docker-compose.sdlc-direct.yml registers Aegis instead.) Adds it once; it never changes an
+  # existing client, and a client an earlier setup registered (`aegis`) stays until you delete its row (docker/README.md).
+  sdlc-register:
+    profiles: ["sdlc"]
+    image: aegis-sdlc:local
+    # built by sdlc-migrate / sdlc-api in this stack; there is nothing to pull
+    pull_policy: never
+    container_name: aegis-sdlc-register
+    restart: "no"
+    healthcheck:
+      disable: true
+    networks:
+      - sdlc-net
+    environment:
+      <<: *sdlc-env
+      SDLC_CLIENT_ID: ${SDLC_PUBLIC_API_SERVICE_ID:-public-api}
+      SDLC_AEGIS_WEBHOOK_URL: ${SDLC_VIA_GATEWAY_URL:-http://sdlc-public-api:8080}/v1/client-events
+      SDLC_AEGIS_JWKS_URL: ${SDLC_VIA_GATEWAY_URL:-http://sdlc-public-api:8080}/.well-known/jwks.json
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        if aegis-sdlc client list | grep -qw "$${SDLC_CLIENT_ID}"; then echo "client $${SDLC_CLIENT_ID} already registered"; exit 0; fi
+        aegis-sdlc client add "$${SDLC_CLIENT_ID}" Aegis "$${SDLC_AEGIS_WEBHOOK_URL}" "$${SDLC_AEGIS_JWKS_URL}"
+    depends_on:
+      sdlc-migrate:
+        condition: service_completed_successfully
+    volumes:
+      - ../.secrets/sdlc:/run/secrets/sdlc:ro
+      - sdlc_redis_ca:/run/sdlc-redis-ca:ro
+      - ../.secrets/db:/run/secrets/db:ro
+
+  sdlc-api:
+    profiles: ["sdlc"]
+    build: *sdlc-build
+    image: aegis-sdlc:local
+    container_name: aegis-sdlc-api
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
+    command: ["serve"]
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment: *sdlc-env
+    networks:
+      - sdlc-net
+    depends_on:
+      sdlc-migrate:
+        condition: service_completed_successfully
+      sdlc-register:
+        condition: service_completed_successfully
+      sdlc-redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${SDLC_HOST_PORT:-8020}:8000"
+    volumes:
+      - ../.secrets/sdlc:/run/secrets/sdlc:ro
+      - sdlc_redis_ca:/run/sdlc-redis-ca:ro
+      - ../.secrets/db:/run/secrets/db:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+
+  # The Public API gateway (SDLC v5; repo SDLC---PublicAPI): Aegis and the service talk only through it. Optional and not
+  # started by default (profile `sdlc-gateway`). Set SDLC_SERVICE_URL=http://sdlc-public-api:8080, SDLC_SERVICE_ID=public-api,
+  # SDLC_INBOUND_JWKS_URL=http://sdlc-public-api:8080/.well-known/jwks.json and SDLC_INBOUND_ISSUER=public-api for Aegis to use it.
+  # Needs .secrets/public-api/public-api.pem (Ed25519, readable by user 10001) and repositories.json (the allow-list; the
+  # file is the upper bound: the gateway refuses to register a repository it does not list).
+  # It is the only container on both `default` (Aegis) and `sdlc-net` (the service and its Redis): the way between them.
+  sdlc-public-api:
+    profiles: ["sdlc-gateway"]
+    build:
+      context: ${SDLC_PUBLIC_API_CONTEXT:-../../SDLC---PublicAPI/gateway}
+    image: aegis-public-api:local
+    container_name: aegis-sdlc-public-api
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PUBLIC_API_SERVICE_ID: ${SDLC_PUBLIC_API_SERVICE_ID:-public-api}
+      PUBLIC_API_SIGNING_KEY_FILE: /keys/public-api.pem
+      PUBLIC_API_SIGNING_KEY_ID: ${SDLC_PUBLIC_API_KEY_ID:-public-api-1}
+      PUBLIC_API_AEGIS_BASE_URL: ${SDLC_AEGIS_BASE_URL:-http://backend:8000}
+      PUBLIC_API_AEGIS_JWKS_URL: ${SDLC_AEGIS_JWKS_URL:-http://backend:8000/.well-known/jwks.json}
+      PUBLIC_API_AEGIS_CLIENT_ID: ${SDLC_CLIENT_ID:-aegis}
+      PUBLIC_API_AEGIS_EVENTS_URL: ${SDLC_AEGIS_WEBHOOK_URL:-http://backend:8000/api/v1/sdlc/events}
+      PUBLIC_API_SDLC_BASE_URL: ${SDLC_PUBLIC_API_SDLC_BASE_URL:-http://sdlc-api:8000}
+      PUBLIC_API_SDLC_JWKS_URL: ${SDLC_PUBLIC_API_SDLC_JWKS_URL:-http://sdlc-api:8000/.well-known/jwks.json}
+      PUBLIC_API_SDLC_SERVICE_ID: ${SDLC_PUBLIC_API_SDLC_SERVICE_ID:-aegis-sdlc}
+      # the SDLC side's Redis (sdlc-redis, SDLC_REDIS_PASSWORD), not Aegis's
+      PUBLIC_API_REDIS_URL: rediss://:${SDLC_REDIS_PASSWORD:-}@${SDLC_REDIS_HOST:-sdlc-redis}:${SDLC_REDIS_PORT:-6379}/${SDLC_PUBLIC_API_REDIS_DB:-2}?ssl_cert_reqs=required&ssl_check_hostname=true&ssl_ca_certs=${SDLC_REDIS_CA_FILE:-/run/sdlc-redis-ca/ca.pem}
+      PUBLIC_API_REPOSITORIES_FILE: /keys/repositories.json
+      PUBLIC_API_DAILY_PR_LIMIT: ${SDLC_PUBLIC_API_DAILY_PR_LIMIT:-20}
+    networks:
+      - default
+      - sdlc-net
+    depends_on:
+      sdlc-redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${SDLC_PUBLIC_API_HOST_PORT:-8080}:8080"
+    volumes:
+      - ../.secrets/public-api:/keys:ro
+      - sdlc_redis_ca:/run/sdlc-redis-ca:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).status == 200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+
+  # Runs the work items' stages (planning, tests, code, scans, review, the pull request). It reaches sandboxd on the
+  # control network only, and GitHub and Aegis over the default network. It holds no Docker socket.
+  sdlc-worker:
+    profiles: ["sdlc"]
+    image: aegis-sdlc:local
+    # built by sdlc-migrate / sdlc-api in this stack; there is nothing to pull
+    pull_policy: never
+    container_name: aegis-sdlc-worker
+    restart: unless-stopped
+    mem_limit: 768m
+    cpus: 1.0
+    command: ["worker", "--concurrency", "2"]
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment: *sdlc-env
+    networks:
+      - sdlc-net
+      - sdlc-control
+    depends_on:
+      sdlc-api:
+        condition: service_healthy
+      sdlc-sandboxd:
+        condition: service_healthy
+    volumes:
+      - ../.secrets/sdlc:/run/secrets/sdlc:ro
+      - sdlc_redis_ca:/run/sdlc-redis-ca:ro
+      - ../.secrets/db:/run/secrets/db:ro
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A aegis_sdlc.celery_app inspect ping --timeout 5 | grep -q pong"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+
+  # The scheduler: the orchestrator's tick every 60 s (timeouts, reminders, recovery) and the event outbox sweep.
+  sdlc-beat:
+    profiles: ["sdlc"]
+    image: aegis-sdlc:local
+    # built by sdlc-migrate / sdlc-api in this stack; there is nothing to pull
+    pull_policy: never
+    container_name: aegis-sdlc-beat
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.25
+    command: ["beat"]
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment: *sdlc-env
+    # beat writes its schedule file in the working directory
+    working_dir: /tmp
+    tmpfs:
+      - /tmp
+    networks:
+      - sdlc-net
+    depends_on:
+      sdlc-api:
+        condition: service_healthy
+    volumes:
+      - ../.secrets/sdlc:/run/secrets/sdlc:ro
+      - sdlc_redis_ca:/run/sdlc-redis-ca:ro
+      - ../.secrets/db:/run/secrets/db:ro
+    healthcheck:
+      # beat serves nothing: healthy while the container's main process (pid 1) is still `aegis-sdlc beat`
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0 if open('/proc/1/cmdline', 'rb').read().rstrip(bytes(1)).endswith(b'beat') else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # Builds and tags the workspace image sandboxd starts containers from, then exits.
+  sdlc-workspace-image:
+    profiles: ["sdlc"]
+    build:
+      context: ${SDLC_SERVICE_DIR:-../../SDLC-Service}/images/workspace
+    image: sdlc-workspace:local
+    container_name: aegis-sdlc-workspace-image
+    command: ["true"]
+    restart: "no"
+    networks:
+      - sdlc-control
+
+  # The two allow-list egress proxies (Squid): the only containers that join a sandbox network and an outbound network.
+  # `ws` reaches GitHub only; `deps` reaches the package mirrors only. The lists are images/egress/allow-*.txt in the SDLC-Service repo,
+  # baked into the image (change one, rebuild).
+  sdlc-egress-ws: &sdlc-egress
+    profiles: ["sdlc"]
+    build:
+      context: ${SDLC_SERVICE_DIR:-../../SDLC-Service}/images/egress
+    image: sdlc-egress:local
+    container_name: aegis-sdlc-egress-ws
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      EGRESS_ALLOW: allow-ws.txt
+    networks:
+      - sdlc-outbound
+      - sdlc-sb-ws
+
+  sdlc-egress-deps:
+    <<: *sdlc-egress
+    container_name: aegis-sdlc-egress-deps
+    environment:
+      EGRESS_ALLOW: allow-deps.txt
+    networks:
+      - sdlc-outbound
+      - sdlc-sb-deps
+
+  # THE ONLY SERVICE THAT MOUNTS THE DOCKER SOCKET. The socket is root:root on Docker Desktop, so this runs as root to read
+  # it, which sandboxd must never be (nor in group 0). It publishes no port and shares one internal network with sandboxd
+  # only. It filters by API section and method, not by request body: whoever reaches it could still create a privileged
+  # container, so the control network, SDLC_SANDBOX_TOKEN and the fixed container specs in sandboxd stay the real defence.
+  # Not read_only: it renders its haproxy config into its own image at start; all capabilities are dropped instead.
+  sdlc-docker-proxy:
+    profiles: ["sdlc"]
+    image: tecnativa/docker-socket-proxy:0.3.0@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
+    container_name: aegis-sdlc-docker-proxy
+    restart: unless-stopped
+    mem_limit: 128m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      LOG_LEVEL: warning
+      # Audited against SDLC-Service src/aegis_sdlc/sandbox/docker_ops.py (the only Docker client in the service): it calls
+      # _ping; containers create/start/inspect/list/kill/logs/delete; exec create/start/inspect; images inspect and pull;
+      # networks inspect (and create, only if one is missing: compose already creates the three it uses); volumes
+      # inspect/create/list/delete. Every section enabled below is used, and each one it does not use is off (the list after
+      # these). The proxy filters by section and method, so POST (needed to create anything) cannot be narrowed further: what
+      # remains is that anything that reaches this proxy can create a container with any image, mount or privilege, and a
+      # privileged one is root on the Docker host. Keep it unreachable (internal network, sandboxd only) and sandboxd's specs
+      # fixed. For a stronger boundary run Docker for the sandbox rootless, or on a separate VM / host, and point DOCKER_HOST
+      # at that daemon (docker/README.md, "The Docker socket and its proxy").
+      PING: 1
+      CONTAINERS: 1
+      EXEC: 1
+      IMAGES: 1
+      NETWORKS: 1
+      VOLUMES: 1
+      POST: 1
+      DELETE: 1
+      # everything else is refused
+      INFO: 0
+      EVENTS: 0
+      BUILD: 0
+      COMMIT: 0
+      AUTH: 0
+      SECRETS: 0
+      CONFIGS: 0
+      SERVICES: 0
+      SWARM: 0
+      NODES: 0
+      TASKS: 0
+      PLUGINS: 0
+      SYSTEM: 0
+      DISTRIBUTION: 0
+      SESSION: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - sdlc-docker
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:2375/_ping || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # The one process that drives Docker (through sdlc-docker-proxy). It starts the workspace, install and test containers from fixed specs
+  # (SDLC-Service src/aegis_sdlc/sandbox/specs.py); callers choose an image key and argv, never mounts, networks or
+  # privileges. It has no database, queue or signing key, and sits on the control network only: only sdlc-worker reaches it.
+  sdlc-sandboxd:
+    profiles: ["sdlc"]
+    build: *sdlc-build
+    image: aegis-sdlc:local
+    container_name: aegis-sdlc-sandboxd
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    # user 10001 (the image's), no extra group and no socket: the Docker API is reached only through sdlc-docker-proxy,
+    # which passes the API sections sandboxd uses and nothing else (docker/README.md, "The Docker socket and its proxy").
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    entrypoint: ["sh", "/sandboxd-entrypoint.sh"]
+    environment:
+      DOCKER_HOST: tcp://sdlc-docker-proxy:2375
+      SDLC_APP_ENV: ${SDLC_APP_ENV:-local}
+      SDLC_SANDBOX_TOKEN: ${SDLC_SANDBOX_TOKEN:-}
+      SDLC_SANDBOX_ALLOW_FIXTURES: ${SDLC_SANDBOX_ALLOW_FIXTURES:-false}
+      SDLC_SANDBOX_WS_NETWORK: sdlc-sb-ws
+      SDLC_SANDBOX_DEPS_NETWORK: sdlc-sb-deps
+      SDLC_SANDBOX_WS_PROXY: http://sdlc-egress-ws:3128
+      SDLC_SANDBOX_DEPS_PROXY: http://sdlc-egress-deps:3128
+      SDLC_SANDBOX_MAX_WORKSPACES: ${SDLC_SANDBOX_MAX_WORKSPACES:-10}
+    networks:
+      - sdlc-control
+      - sdlc-docker
+    depends_on:
+      sdlc-docker-proxy:
+        condition: service_healthy
+      sdlc-workspace-image:
+        condition: service_completed_successfully
+      sdlc-egress-ws:
+        condition: service_started
+      sdlc-egress-deps:
+        condition: service_started
+    volumes:
+      - ./sdlc/sandboxd-entrypoint.sh:/sandboxd-entrypoint.sh:ro
+      - ./sdlc/sandbox-images.json:/etc/sdlc/sandbox-images.json:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+
+networks:
+  # Who may read Loki (it has no login): see docker/observability/docker-compose.yml. Only the backend, worker and signals join
+  # it here. Declared by both compose files; the first stack up creates it and Compose warns once in the other.
+  aegis-loki:
+    name: aegis-loki
+  # The SDLC service's side: sdlc-api, worker, beat, the one-shots, sdlc-redis, the database (which is on `default` too) and
+  # the gateway (also on `default`). Aegis's backend is not on it. Not internal: the service reaches GitHub (the App) and
+  # an external PostgreSQL from here.
+  sdlc-net:
+  # Sandbox networks: `internal: true` means no route out. Containers sandboxd starts join one of them; only the two egress
+  # proxies also join sdlc-outbound, so anything that ignores the proxy has no route at all. The names are fixed because
+  # sandboxd (SDLC_SANDBOX_*_NETWORK) attaches containers by name.
+  sdlc-sb-ws:
+    name: sdlc-sb-ws
+    internal: true
+  sdlc-sb-deps:
+    name: sdlc-sb-deps
+    internal: true
+  # the proxies' way out
+  sdlc-outbound:
+    name: sdlc-outbound
+  # worker <-> sandboxd only; no route out
+  sdlc-control:
+    name: sdlc-control
+    internal: true
+  # sandboxd <-> sdlc-docker-proxy only; no route out
+  sdlc-docker:
+    name: sdlc-docker
+    internal: true
+
+volumes:
+  database_data:
+  redis_data:
+  sdlc_redis_data:
+  sdlc_redis_tls:
+  sdlc_redis_ca:
+  kafka_data:
+  signals_state:
+  qdrant_data:
+  tei_cache:
+  kb_objects:

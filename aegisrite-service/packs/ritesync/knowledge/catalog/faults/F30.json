@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "human",
+    "implemented": true
+  },
+  "component": "Control DB",
+  "description": "Sentinel cannot use the control database: it is unreachable, or its archive log area is full (ORA-00257), so it stops accepting work.",
+  "item_id": "F30",
+  "kind": "fault",
+  "severity": "high",
+  "source": "Infra",
+  "tier": "human",
+  "title": "Unreachable, or archiver stuck (ORA-00257, seen 21 Sep)",
+  "usual_fix": "A DBA frees the archive log area or restores the connection. Sentinel and RiteSync recover once it answers."
+}

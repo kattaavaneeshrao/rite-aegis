@@ -1,0 +1,7 @@
+# dev: deployed on every push to the dev branch, into the namespace sdlc (its own: Aegis's network
+# rules in aegisrite would block calls into it). Aegis's pods call it as
+# http://public-api.sdlc.svc.cluster.local:8080.
+environment: dev
+
+# 127.0.0.1:30100 on the server, for nginx if something outside the cluster must call the gateway.
+nodePort: 30100

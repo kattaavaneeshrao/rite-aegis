@@ -1,0 +1,32 @@
+{{- /*
+  The gateway's settings from the GitHub environment (values `settings`, written by
+  .github/deploy/scripts/gateway_settings.py), and the operator's repository allow-list. Part of the
+  release: when Helm rolls a deploy back, the settings go back with the pods. No secret in here.
+*/ -}}
+{{- if not .Values.settings }}
+{{- fail "settings are missing: pass the values file from .github/deploy/scripts/gateway_settings.py (render, or render --sample for a local try)" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: public-api-config
+  labels:
+    {{- include "gw.labels" (dict "ctx" $ "name" "public-api") | nindent 4 }}
+data:
+  {{- range $key, $value := .Values.settings }}
+  {{- if not (hasPrefix "PUBLIC_API_" $key) }}
+  {{- fail (printf "settings: %s is not a gateway setting (PUBLIC_API_*)" $key) }}
+  {{- end }}
+  {{ $key }}: {{ $value | toString | toJson }}
+  {{- end }}
+{{- with .Values.repositories }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: public-api-repositories
+  labels:
+    {{- include "gw.labels" (dict "ctx" $ "name" "public-api") | nindent 4 }}
+data:
+  repositories.json: {{ . | toJson }}
+{{- end }}

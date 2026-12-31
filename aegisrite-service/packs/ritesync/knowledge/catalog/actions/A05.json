@@ -1,0 +1,13 @@
+{
+  "attributes": {
+    "implemented": true,
+    "preview": "Set {table} to FULL REFRESH (ATTRIBUTE9)",
+    "protective": false
+  },
+  "description": "Sets the table to FULL REFRESH (ATTRIBUTE9) so every run reloads it in full, for tables with no ROW_ID or primary key (runbook R5).",
+  "item_id": "A05",
+  "kind": "action",
+  "notes": "Precondition: The table has no ROW_ID or primary key. Verification: ATTRIBUTE9 reads FULLREFRESH. Rollback: Clear ATTRIBUTE9. Affects: RiteSync control table (RITE_MASTER_SYNC).",
+  "tier": "approve",
+  "title": "Set full refresh"
+}

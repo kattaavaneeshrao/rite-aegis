@@ -1,0 +1,3 @@
+# dev: deployed on every push to the dev branch, into the namespace sdlc, next to the SDLC public
+# API (the gateway). The gateway calls it as http://sdlc-api.sdlc.svc.cluster.local:8000.
+environment: dev

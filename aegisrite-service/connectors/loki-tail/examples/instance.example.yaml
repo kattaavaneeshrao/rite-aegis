@@ -1,0 +1,21 @@
+# One connector instance = one app (or one app in one environment) on a Loki.
+# To onboard another app on the SAME Loki, copy this file and change metadata.id, metadata.product and `selector`.
+apiVersion: aegis/v1
+kind: ConnectorInstance
+metadata:
+  id: common-service-loki          # unique; also names the cursor file
+  product: common-service          # the Aegis product this app belongs to
+  environment: STALLION_PROD       # an Aegis environment name (example value)
+spec:
+  type: loki-tail
+  schedule: {interval: 5s}
+  config:
+    # The Loki base address. Pasting the full .../loki/api/v1/query_range address also works.
+    url: http://loki.example:3100
+    # Which logs are this app's. Any LogQL log query; add labels to narrow it, e.g. {job="x", env="prod"}.
+    selector: '{job="common-service"}'
+    batchLimit: 100
+  # Add these only if that Loki needs a login (auth: bearer or basic) or is multi-tenant (tenant):
+  #   config.auth: bearer
+  #   config.tenant: my-tenant
+  #   secrets: {token: env://MY_LOKI_TOKEN}

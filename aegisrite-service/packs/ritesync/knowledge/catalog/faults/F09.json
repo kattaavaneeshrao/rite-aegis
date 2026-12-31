@@ -1,0 +1,15 @@
+{
+  "attributes": {
+    "allowed_tiers": "approve",
+    "implemented": true
+  },
+  "component": "Extractor",
+  "description": "The table has been in Processing longer than it normally takes (judged against its own recent runs) and the extractor has written no log line for it lately.",
+  "item_id": "F09",
+  "kind": "fault",
+  "severity": "medium",
+  "source": "Blueprint F5",
+  "tier": "approve",
+  "title": "Stuck in Processing",
+  "usual_fix": "Reset it to its last load type so the extractor picks it up again (with approval)."
+}

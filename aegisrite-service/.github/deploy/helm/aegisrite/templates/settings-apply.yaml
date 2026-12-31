@@ -1,0 +1,104 @@
+{{- if include "aegis.fileSettings" . }}
+{{- /*
+  The settings from the encrypted settings file on the server (.github/deploy/SETTINGS.md, "The
+  settings file"). The deploy job reads only its ciphertext (age, armored) and puts it in the values;
+  it never sees a setting or the key. Before every install, upgrade and rollback this hook, in the
+  cluster:
+    1. aegis-vault-start reads the age key (settings.vault.ageKey) from OCI Vault into this one
+       process's memory, signed in as the server (the pod's vault label lets it reach the metadata
+       service, network-policy.yaml);
+    2. aegis_env.py apply decrypts the file, checks every setting against .env.example as `render`
+       does for GitHub's variables, builds kb's and Core's settings from them, and writes the Secrets
+       aegis-config, aegis-kb-env and aegis-core-env, which the pods read (aegis.settingsRef).
+  A missing or wrong setting, or a file the key can't open, fails here, named in this Job's log,
+  before anything changes. On a rollback the hook comes from the release being restored, so its
+  ciphertext, and with it its settings, come back too.
+
+  The one pod with a service-account token: aegis-settings, made by make-deployer.sh with a Role that
+  may only update those three Secrets (which it also made, empty). It runs before vault-check.
+*/ -}}
+{{- $v := .Values.settings.vault }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: settings-apply
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "settings-apply") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade,pre-rollback
+    helm.sh/hook-weight: "-20"
+    helm.sh/hook-delete-policy: before-hook-creation
+data:
+  # ciphertext only: unreadable without the key in OCI Vault
+  settings.env.age: {{ required "settings.encrypted is required" .Values.settings.encrypted | toJson }}
+  aegis_env.py: {{ required "files/settings/aegis_env.py is missing: run sync-chart-files.sh" (.Files.Get "files/settings/aegis_env.py") | toJson }}
+  env.example: {{ required "files/settings/env.example is missing: run sync-chart-files.sh" (.Files.Get "files/settings/env.example") | toJson }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: settings-apply
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "settings-apply") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade,pre-rollback
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        {{- include "aegis.labels" (dict "ctx" $ "name" "settings-apply") | nindent 8 }}
+        {{- include "aegis.vaultLabel" . | nindent 8 }}
+    spec:
+      enableServiceLinks: false
+      # Unlike every other pod (aegis.podCommon): it writes the three settings Secrets, and nothing else.
+      serviceAccountName: aegis-settings
+      automountServiceAccountToken: true
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      restartPolicy: Never
+      securityContext:
+        {{- include "aegis.podSecurity" . | nindent 8 }}
+      containers:
+        - name: settings-apply
+          image: {{ include "aegis.image" (dict "ctx" $ "component" "backend") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - aegis-vault-start
+            - python
+            - /settings/aegis_env.py
+            - --example
+            - /settings/env.example
+            - apply
+            - --encrypted
+            - /settings/settings.env.age
+          env:
+            # inline, not the aegis-vault ConfigMap: the hook runs before this release's objects
+            - { name: OCI_VAULT_OCID, value: {{ $v.ocid | quote }} }
+            - { name: OCI_SECRET_PREFIX, value: {{ $v.prefix | default "" | quote }} }
+            - { name: OCI_REGION, value: {{ $v.region | default "" | quote }} }
+            - { name: VAULT_OPTIONAL_SECRETS, value: {{ $v.optional | default "" | quote }} }
+            - { name: VAULT_SECRETS, value: {{ printf "SETTINGS_AGE_KEY=%s" (required "settings.vault.ageKey is required" $v.ageKey) | quote }} }
+            - { name: VAULT_FILES, value: "" }
+            # POSTGRES_SSLROOTCERT needs the CA (aegis-db-ca, from GitHub's secret POSTGRES_CA_PEM)
+            - { name: HAS_DB_CA, value: {{ ternary "true" "false" (not (empty .Values.settings.dbCa)) | quote }} }
+          securityContext:
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          volumeMounts:
+            - name: settings
+              mountPath: /settings
+              readOnly: true
+      volumes:
+        - name: settings
+          configMap:
+            name: settings-apply
+            defaultMode: 0444
+{{- end }}

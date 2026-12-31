@@ -1,0 +1,3 @@
+# Supervisor Lab (a local test page, not part of the service). Install into the service's environment:
+#   uv pip install -r tools/supervisor_lab/requirements.txt
+streamlit==1.67.0

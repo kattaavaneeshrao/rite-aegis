@@ -1,0 +1,239 @@
+{{- $kb := include "aegis.image" (dict "ctx" $ "component" "kb") }}
+{{- /*
+  The knowledge base (story 18, decision G11). Its settings (AEGIS_KB_*) are aegis-kb-env (a
+  ConfigMap, or with the settings file a Secret), built by .github/deploy/scripts/aegis_env.py as x-kb-env builds them in
+  docker-compose.yml, with no password in the database URLs: the image's start command
+  (aegis-vault-start) reads PGPASSWORD and the token secret from OCI Vault, and asyncpg takes the
+  password from PGPASSWORD. kb's schema and login on the external PostgreSQL are made once by the
+  DBA (.github/deploy/README.md).
+
+  kb-api applies kb's migrations in an init container before it starts, and kb-worker waits for
+  kb-api: migrations run with the release's own settings, which are only created with the release
+  (so they can't run as a Helm hook before it).
+*/ -}}
+{{- define "aegis.kbPacks" }}
+{{- /* The packs, which kb reads at /packs: copied from the backend image of the same commit,
+       which carries them (backend/Dockerfile), so the two never disagree. */}}
+- name: copy-packs
+  image: {{ include "aegis.image" (dict "ctx" . "component" "backend") }}
+  imagePullPolicy: {{ .Values.image.pullPolicy }}
+  command: ["sh", "-c", "cp -R /packs/. /work/packs/"]
+  securityContext:
+    {{- include "aegis.containerSecurity" . | nindent 4 }}
+  resources:
+    requests: { cpu: 10m, memory: 32Mi }
+    limits: { cpu: 100m, memory: 64Mi }
+  volumeMounts:
+    - name: packs
+      mountPath: /work/packs
+{{- end }}
+{{- define "aegis.kbVolumes" }}
+- name: packs
+  emptyDir: {}
+- name: objects
+  persistentVolumeClaim:
+    claimName: kb-objects
+- name: db-ca
+  configMap:
+    name: aegis-db-ca
+    defaultMode: 0444
+{{ include "aegis.scriptsVolume" . }}
+{{- end }}
+{{- define "aegis.kbMounts" }}
+- name: packs
+  mountPath: /packs
+  readOnly: true
+- name: objects
+  mountPath: /data/objects
+- name: db-ca
+  mountPath: /run/secrets/db
+  readOnly: true
+{{- end }}
+# Files kb stores (KB_OBJECT_BACKEND=local), shared by kb-api and kb-worker.
+{{ include "aegis.pvc" (dict "ctx" $ "name" "kb-objects" "component" "kb" "size" .Values.kbObjects.storage "accessMode" .Values.kbObjects.accessMode) }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kb-api
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "kb-api") | nindent 4 }}
+spec:
+  replicas: 1
+  {{- if eq .Values.kbObjects.accessMode "ReadWriteOnce" }}
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" $ "name" "kb-api") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aegis.labels" (dict "ctx" $ "name" "kb-api") | nindent 8 }}
+        {{- include "aegis.vaultLabel" . | nindent 8 }}
+      annotations:
+        {{- include "aegis.checksum" (pick .Values.settings "kbEnv" "vault" "dbCa" "encrypted") | nindent 8 }}
+    spec:
+      {{- include "aegis.podCommon" . | nindent 6 }}
+      securityContext:
+        {{- include "aegis.podSecurity" . | nindent 8 }}
+      initContainers:
+        {{- include "aegis.kbPacks" . | nindent 8 }}
+        # kb's schema, before the API serves; a failure keeps the pod from starting, and the
+        # deploy rolls back.
+        - name: kb-migrate
+          image: {{ $kb }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["migrate"]
+          envFrom:
+            - {{ include "aegis.settingsRef" . }}:
+                name: aegis-kb-env
+            - configMapRef:
+                name: aegis-vault
+          env:
+            {{- if include "aegis.fileSettings" . }}
+            # Which login migrates depends on the settings (KB_MIGRATION_DB_USER), so with the settings
+            # file the hook works it out and writes it with the rest (settings-apply.yaml).
+            - name: VAULT_SECRETS
+              valueFrom:
+                secretKeyRef:
+                  name: aegis-kb-env
+                  key: KB_MIGRATE_VAULT_SECRETS
+            - { name: VAULT_FILES, value: "" }
+            {{- else }}
+            {{- include "aegis.vaultEnv" (dict "secrets" .Values.settings.vault.kbMigrate) | nindent 12 }}
+            {{- end }}
+          securityContext:
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          volumeMounts:
+            - name: db-ca
+              mountPath: /run/secrets/db
+              readOnly: true
+      containers:
+        - name: kb-api
+          image: {{ $kb }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve", "--port", "8000"]
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - {{ include "aegis.settingsRef" . }}:
+                name: aegis-kb-env
+            - configMapRef:
+                name: aegis-vault
+          env:
+            {{- include "aegis.vaultEnv" (dict "secrets" .Values.settings.vault.kb) | nindent 12 }}
+          # /healthz, not /readyz: /readyz also needs the vector store and TEI, and the backend
+          # already answers from the catalog files and Postgres while kb can't (docker-compose.yml).
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 15
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 4
+          resources:
+            {{- toYaml .Values.kbApi.resources | nindent 12 }}
+          securityContext:
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            {{- include "aegis.kbMounts" . | nindent 12 }}
+      volumes:
+        {{- include "aegis.kbVolumes" . | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kb-api
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "kb-api") | nindent 4 }}
+spec:
+  selector:
+    {{- include "aegis.selector" (dict "ctx" $ "name" "kb-api") | nindent 4 }}
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+# Syncs the packs' file sources (the runbooks) into the index.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kb-worker
+  labels:
+    {{- include "aegis.labels" (dict "ctx" $ "name" "kb-worker") | nindent 4 }}
+spec:
+  replicas: 1
+  {{- if eq .Values.kbObjects.accessMode "ReadWriteOnce" }}
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" $ "name" "kb-worker") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aegis.labels" (dict "ctx" $ "name" "kb-worker") | nindent 8 }}
+        {{- include "aegis.vaultLabel" . | nindent 8 }}
+      annotations:
+        {{- include "aegis.checksum" (pick .Values.settings "kbEnv" "vault" "dbCa" "encrypted") | nindent 8 }}
+    spec:
+      {{- include "aegis.podCommon" . | nindent 6 }}
+      securityContext:
+        {{- include "aegis.podSecurity" . | nindent 8 }}
+      {{- if eq .Values.kbObjects.accessMode "ReadWriteOnce" }}
+      # The shared volume can be mounted on one node only: run beside kb-api.
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  {{- include "aegis.selector" (dict "ctx" $ "name" "kb-api") | nindent 18 }}
+      {{- end }}
+      initContainers:
+        {{- include "aegis.kbPacks" . | nindent 8 }}
+        # After kb-api, which applies the migrations.
+        {{- include "aegis.waitFor" (dict "ctx" $ "name" "wait-for-kb-api" "image" $kb "url" "http://kb-api:8000/healthz") | nindent 8 }}
+      containers:
+        - name: kb-worker
+          image: {{ $kb }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["worker"]
+          envFrom:
+            - {{ include "aegis.settingsRef" . }}:
+                name: aegis-kb-env
+            - configMapRef:
+                name: aegis-vault
+          env:
+            {{- include "aegis.vaultEnv" (dict "secrets" .Values.settings.vault.kb) | nindent 12 }}
+          # It serves no HTTP: alive while its main process is still the worker (docker-compose.yml).
+          livenessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import sys; sys.exit(0 if open('/proc/1/cmdline', 'rb').read().rstrip(bytes(1)).endswith(b'worker') else 1)"
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.kbWorker.resources | nindent 12 }}
+          securityContext:
+            {{- include "aegis.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            {{- include "aegis.kbMounts" . | nindent 12 }}
+      volumes:
+        {{- include "aegis.kbVolumes" . | nindent 8 }}

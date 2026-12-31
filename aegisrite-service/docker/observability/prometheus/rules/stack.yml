@@ -1,0 +1,42 @@
+# Alerts about the observability pipeline itself: if logs or metrics stop arriving, Aegis detection goes blind
+# (TRD 18.4: every failure mode ends in "detect but do not act"). These route to the platform team through a
+# channel independent of Aegis (NFR-17); this repo defines the rules, the platform team owns the routing.
+groups:
+  - name: aegis-stack
+    rules:
+      - alert: AegisStackTargetDown
+        expr: up{job=~"loki|tempo|alloy|grafana|prometheus"} == 0
+        for: 2m
+        labels: { severity: critical, team: platform }
+        annotations:
+          summary: "{{ $labels.job }} is down"
+          description: "Prometheus cannot scrape {{ $labels.job }} ({{ $labels.instance }}) for 2 minutes."
+
+      - alert: AegisAlloyLogWritesFailing
+        expr: rate(loki_write_dropped_entries_total[5m]) > 0
+        for: 5m
+        labels: { severity: critical, team: platform }
+        annotations:
+          summary: "Alloy is dropping log lines"
+          description: "Log lines are being dropped on the way to Loki; detections that depend on them will be late or missing."
+
+      - alert: AegisAlloyRemoteWriteFailing
+        expr: rate(prometheus_remote_storage_samples_failed_total[5m]) > 0
+        for: 5m
+        labels: { severity: critical, team: platform }
+        annotations:
+          summary: "Alloy cannot write metrics to Prometheus"
+
+      - alert: AegisLokiIngestionRejected
+        expr: sum(rate(loki_discarded_samples_total[5m])) by (reason) > 0
+        for: 5m
+        labels: { severity: warning, team: platform }
+        annotations:
+          summary: "Loki is rejecting log lines ({{ $labels.reason }})"
+          description: "Typical reasons: too old, rate limited, too many streams (a label with unbounded values)."
+
+  - name: aegis-stack-recording
+    rules:
+      # total log lines per second shipped to Loki, for the dashboards and capacity planning
+      - record: aegis:log_lines:rate5m
+        expr: sum(rate(loki_write_sent_entries_total[5m]))

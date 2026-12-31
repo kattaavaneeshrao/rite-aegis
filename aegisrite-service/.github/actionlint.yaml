@@ -1,0 +1,6 @@
+# actionlint (run by the deploy-check job): the labels of the self-hosted runners, one per
+# environment's server, which the deploy job runs on (.github/deploy/README.md).
+self-hosted-runner:
+  labels:
+    - aegis-dev
+    - aegis-sit
